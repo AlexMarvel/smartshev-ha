@@ -6,7 +6,7 @@ import asyncio
 import json as json_module
 import logging
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
@@ -237,19 +237,38 @@ class ShevLoggerApi:
         return payload
 
 
-class ShevLoggerCloudApi(ShevLoggerApi):
-    """Connection to one gateway via the SmartShev cloud.
+class _SmartShevCloud(ShevLoggerApi):
+    """HTTPS requests to the SmartShev server."""
 
-    Settings are written through the server's command queue: the server checks
-    the account role and profile bounds, and a write succeeds only after the
-    gateway confirms it.
-    """
-
-    def __init__(self, session: ClientSession, token: str = "") -> None:
+    def __init__(self, session: ClientSession, token: str, path: str) -> None:
         self._session = session
         self.host = urlsplit(CLOUD_URL).hostname or ""
         self._token = token
-        self._base_url = f"{CLOUD_URL}/api/v1/home-assistant"
+        self._base_url = f"{CLOUD_URL}/api/v1/{path}"
+
+    @staticmethod
+    async def _raise_for_status(response: ClientResponse) -> None:
+        # The server explains a rejected setting (bounds, active scenario,
+        # pending write); keep that safe, short reason for the user.
+        if response.status in (400, 409):
+            raw = await response.read()
+            try:
+                payload = json_module.loads(raw) if len(raw) <= 4096 else None
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            reason = payload.get("error") if isinstance(payload, dict) else None
+            raise ShevLoggerConnectionError(
+                reason[:200] if isinstance(reason, str) and reason
+                else f"HTTP {response.status}"
+            )
+        await ShevLoggerApi._raise_for_status(response)
+
+
+class ShevLoggerAccountLink(_SmartShevCloud):
+    """One-time SmartShev account link that issues a gateway credential."""
+
+    def __init__(self, session: ClientSession, ticket: str = "") -> None:
+        super().__init__(session, ticket, "home-assistant")
 
     async def async_begin_account_link(self) -> dict[str, Any]:
         return await self._json_once("account-link/start", method="POST", json={})
@@ -265,11 +284,19 @@ class ShevLoggerCloudApi(ShevLoggerApi):
             raise ShevLoggerConnectionError("Invalid SmartShev gateway credential")
         return token
 
-    async def async_get_schema(self) -> dict[str, Any]:
-        result = await self._json("schema")
-        if not isinstance(result.get("entities"), list):
-            raise ShevLoggerConnectionError("Invalid entity catalogue")
-        return result
+
+class ShevLoggerCloudApi(_SmartShevCloud):
+    """One gateway through the SmartShev cloud device API.
+
+    The server serves the gateway's own local contract (state, schema,
+    outages), so everything but writing is shared with the LAN client.
+    Settings are written through the server's command queue: the server checks
+    the account role and profile bounds, and a write succeeds only after the
+    gateway confirms it.
+    """
+
+    def __init__(self, session: ClientSession, token: str, device_id: str) -> None:
+        super().__init__(session, token, f"devices/{quote(device_id, safe='')}")
 
     async def async_write(self, key: str, value: int | float) -> dict[str, Any]:
         # A write is never retried: a lost reply may already have queued it.
@@ -294,20 +321,3 @@ class ShevLoggerCloudApi(ShevLoggerApi):
         raise ShevLoggerConnectionError(
             "The gateway has not confirmed the change yet; check the value later"
         )
-
-    @staticmethod
-    async def _raise_for_status(response: ClientResponse) -> None:
-        # The server explains a rejected setting (bounds, active scenario,
-        # pending write); keep that safe, short reason for the user.
-        if response.status in (400, 409):
-            raw = await response.read()
-            try:
-                payload = json_module.loads(raw) if len(raw) <= 4096 else None
-            except (ValueError, UnicodeDecodeError):
-                payload = None
-            reason = payload.get("error") if isinstance(payload, dict) else None
-            raise ShevLoggerConnectionError(
-                reason[:200] if isinstance(reason, str) and reason
-                else f"HTTP {response.status}"
-            )
-        await ShevLoggerApi._raise_for_status(response)

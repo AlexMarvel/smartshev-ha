@@ -54,10 +54,10 @@ class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
             (200, b'{"apiVersion":1,"status":"delivered"}'),
             (200, b'{"apiVersion":1,"status":"completed"}'),
         )
-        result = await API.ShevLoggerCloudApi(session, "grant").async_write("soc", 56)
+        result = await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_write("soc", 56)
         self.assertEqual(result, {"ok": True, "commandId": 7})
         args, kwargs = session.calls[0]
-        self.assertEqual(args, ("POST", "https://smartshev.pp.ua/api/v1/home-assistant/write"))
+        self.assertEqual(args, ("POST", "https://smartshev.pp.ua/api/v1/devices/SL-TEST/write"))
         self.assertEqual(kwargs["json"], {"key": "soc", "value": 56})
         self.assertEqual(kwargs["headers"], {"Authorization": "Bearer grant"})
         self.assertEqual(
@@ -71,28 +71,28 @@ class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
             (200, b'{"apiVersion":1,"status":"failed","error":"inverter rejected"}'),
         )
         with self.assertRaisesRegex(API.ShevLoggerConnectionError, "inverter rejected"):
-            await API.ShevLoggerCloudApi(failed, "grant").async_write("soc", 56)
+            await API.ShevLoggerCloudApi(failed, "grant", "SL-TEST").async_write("soc", 56)
 
         busy = Sequence((409, b'{"error":"another inverter setting is still pending"}'))
         with self.assertRaisesRegex(API.ShevLoggerConnectionError, "still pending"):
-            await API.ShevLoggerCloudApi(busy, "grant").async_write("soc", 56)
+            await API.ShevLoggerCloudApi(busy, "grant", "SL-TEST").async_write("soc", 56)
         self.assertEqual(len(busy.calls), 1)
 
         lost = Sequence((502, b""))
         with self.assertRaises(API.ShevLoggerConnectionError):
-            await API.ShevLoggerCloudApi(lost, "grant").async_write("soc", 56)
+            await API.ShevLoggerCloudApi(lost, "grant", "SL-TEST").async_write("soc", 56)
         self.assertEqual(len(lost.calls), 1)
 
         viewer = Sequence((403, b'{"error":"control_required"}'))
         with self.assertRaises(API.ShevLoggerAuthError) as raised:
-            await API.ShevLoggerCloudApi(viewer, "grant").async_write("soc", 56)
+            await API.ShevLoggerCloudApi(viewer, "grant", "SL-TEST").async_write("soc", 56)
         self.assertEqual(raised.exception.reason, "control_required")
 
 
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_pairing_uses_https_and_does_not_retry_one_time_codes(self):
         session = Session(502, b'')
-        client = API.ShevLoggerCloudApi(session)
+        client = API.ShevLoggerAccountLink(session)
         with self.assertRaises(API.ShevLoggerConnectionError):
             await client.async_poll_account_link("one-time-test-code")
         self.assertEqual(len(session.calls), 1)
@@ -206,10 +206,25 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             await API.ShevLoggerApi(old, "192.168.1.20", "test-token").async_get_outages()
         self.assertEqual(len(old.calls), 1)
         cloud = Session(200, b'{"apiVersion":1,"reason":"binding_missing","days":[]}')
-        await API.ShevLoggerCloudApi(cloud, "grant").async_get_outages()
+        await API.ShevLoggerCloudApi(cloud, "grant", "SL-TEST").async_get_outages()
         self.assertEqual(
             cloud.calls[0][0],
-            ("GET", "https://smartshev.pp.ua/api/v1/home-assistant/outages"),
+            ("GET", "https://smartshev.pp.ua/api/v1/devices/SL-TEST/outages"),
+        )
+
+    async def test_cloud_reads_the_gateway_contract_from_the_device_api(self):
+        session = Sequence(
+            (200, b'{"apiVersion":1,"metaRevision":3,"available":true,"data":{"soc":64}}'),
+            (200, b'{"apiVersion":1,"metaRevision":3,"done":true,"entities":[{"key":"soc"}]}'),
+        )
+        client = API.ShevLoggerCloudApi(session, "grant", "SL/TEST")
+        self.assertEqual((await client.async_get_state())["data"], {"soc": 64})
+        schema = await client.async_get_schema()
+        self.assertEqual(schema["entities"], [{"key": "soc"}])
+        self.assertEqual(
+            [call[0] for call in session.calls],
+            [("GET", "https://smartshev.pp.ua/api/v1/devices/SL%2FTEST/state"),
+             ("GET", "https://smartshev.pp.ua/api/v1/devices/SL%2FTEST/schema?cursor=0")],
         )
 
     def test_host_normalization_accepts_local_ipv4_and_hostname(self):

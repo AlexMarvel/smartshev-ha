@@ -57,7 +57,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         return client, modes
 
     async def test_account_chooses_gateway_then_only_permitted_modes(self):
-        with patch.object(FLOW, "ShevLoggerCloudApi") as cloud:
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
             client, modes = await self.account_selection(cloud, "SL-TWO")
             self.assertEqual(modes["menu_options"], ["account_cloud"])
             result = await self.flow.async_step_account_cloud()
@@ -66,7 +66,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["data"], {"cloud_token": "private-device-credential"})
 
     async def test_account_lan_validates_address_and_matches_the_selected_gateway(self):
-        with patch.object(FLOW, "ShevLoggerCloudApi") as cloud:
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
             client, modes = await self.account_selection(cloud, "SL-ONE")
             self.assertEqual(modes["menu_options"], ["account_lan", "account_cloud"])
             unsafe = await self.flow.async_step_account_lan({"host": "8.8.8.8"})
@@ -82,7 +82,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cloud_reauth_only_replaces_grant_for_same_gateway(self):
         self.entry.data = {"cloud_token": "old-grant"}
-        with patch.object(FLOW, "ShevLoggerCloudApi") as cloud:
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
             client = cloud.return_value
             client.async_begin_account_link = AsyncMock(return_value={
                 "code": "c" * 32, "approval": "a" * 32,

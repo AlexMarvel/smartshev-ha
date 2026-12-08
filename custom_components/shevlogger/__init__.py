@@ -36,7 +36,7 @@ class ShevLoggerRuntimeData:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     session = async_get_clientsession(hass)
     cloud = CONF_CLOUD_TOKEN in entry.data
-    api = (ShevLoggerCloudApi(session, entry.data[CONF_CLOUD_TOKEN]) if cloud
+    api = (ShevLoggerCloudApi(session, entry.data[CONF_CLOUD_TOKEN], entry.unique_id) if cloud
            else ShevLoggerApi(session, entry.data["host"], entry.data[CONF_TOKEN]))
     try:
         info = await api.async_get_state()

@@ -20,7 +20,7 @@ from homeassistant.helpers.selector import (
 from .api import (
     ShevLoggerApi,
     ShevLoggerAuthError,
-    ShevLoggerCloudApi,
+    ShevLoggerAccountLink,
     ShevLoggerConnectionError,
     ShevLoggerError,
     normalize_host,
@@ -98,7 +98,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_account(self, user_input=None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
-        client = ShevLoggerCloudApi(async_get_clientsession(self.hass))
+        client = ShevLoggerAccountLink(async_get_clientsession(self.hass))
         if user_input is not None and self._account_link:
             try:
                 payload = await client.async_poll_account_link(self._account_link[0])
@@ -178,7 +178,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not self._cloud_recovery:
             await self.async_set_unique_id(device_id)
             self._abort_if_unique_id_configured()
-        client = ShevLoggerCloudApi(async_get_clientsession(self.hass), self._account_ticket)
+        client = ShevLoggerAccountLink(async_get_clientsession(self.hass), self._account_ticket)
         self._account_ticket = ""
         return await client.async_connect_account(device_id, mode)
 
