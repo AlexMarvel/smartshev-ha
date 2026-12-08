@@ -29,6 +29,66 @@ class Session:
         return self.response
 
 
+class Sequence:
+    """Answers each request with the next scripted (status, payload)."""
+
+    def __init__(self, *responses):
+        self.responses = [Response(status, payload) for status, payload in responses]
+        self.calls = []
+
+    def request(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return self.responses.pop(0)
+
+
+class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self._poll = API.CLOUD_WRITE_POLL_SECONDS
+        API.CLOUD_WRITE_POLL_SECONDS = 0
+        self.addCleanup(setattr, API, "CLOUD_WRITE_POLL_SECONDS", self._poll)
+
+    async def test_cloud_write_succeeds_only_after_gateway_confirmation(self):
+        session = Sequence(
+            (202, b'{"apiVersion":1,"ok":true,"commandId":7}'),
+            (200, b'{"apiVersion":1,"status":"pending"}'),
+            (200, b'{"apiVersion":1,"status":"delivered"}'),
+            (200, b'{"apiVersion":1,"status":"completed"}'),
+        )
+        result = await API.ShevLoggerCloudApi(session, "grant").async_write("soc", 56)
+        self.assertEqual(result, {"ok": True, "commandId": 7})
+        args, kwargs = session.calls[0]
+        self.assertEqual(args, ("POST", "https://smartshev.pp.ua/api/v1/home-assistant/write"))
+        self.assertEqual(kwargs["json"], {"key": "soc", "value": 56})
+        self.assertEqual(kwargs["headers"], {"Authorization": "Bearer grant"})
+        self.assertEqual(
+            [call[0][1].rsplit("/", 2)[-2:] for call in session.calls[1:]],
+            [["commands", "7"]] * 3,
+        )
+
+    async def test_cloud_write_reports_rejection_and_is_never_retried(self):
+        failed = Sequence(
+            (202, b'{"apiVersion":1,"ok":true,"commandId":8}'),
+            (200, b'{"apiVersion":1,"status":"failed","error":"inverter rejected"}'),
+        )
+        with self.assertRaisesRegex(API.ShevLoggerConnectionError, "inverter rejected"):
+            await API.ShevLoggerCloudApi(failed, "grant").async_write("soc", 56)
+
+        busy = Sequence((409, b'{"error":"another inverter setting is still pending"}'))
+        with self.assertRaisesRegex(API.ShevLoggerConnectionError, "still pending"):
+            await API.ShevLoggerCloudApi(busy, "grant").async_write("soc", 56)
+        self.assertEqual(len(busy.calls), 1)
+
+        lost = Sequence((502, b""))
+        with self.assertRaises(API.ShevLoggerConnectionError):
+            await API.ShevLoggerCloudApi(lost, "grant").async_write("soc", 56)
+        self.assertEqual(len(lost.calls), 1)
+
+        viewer = Sequence((403, b'{"error":"control_required"}'))
+        with self.assertRaises(API.ShevLoggerAuthError) as raised:
+            await API.ShevLoggerCloudApi(viewer, "grant").async_write("soc", 56)
+        self.assertEqual(raised.exception.reason, "control_required")
+
+
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_pairing_uses_https_and_does_not_retry_one_time_codes(self):
         session = Session(502, b'')
@@ -40,9 +100,6 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args, ("POST", "https://smartshev.pp.ua/api/v1/home-assistant/account-link/poll"))
         self.assertEqual(kwargs["json"], {"code": "one-time-test-code"})
         self.assertFalse(kwargs["allow_redirects"])
-        with self.assertRaisesRegex(API.ShevLoggerConnectionError, "read-only"):
-            await client.async_write("setting", 1)
-        self.assertEqual(len(session.calls), 1)
 
     async def test_real_http_rejects_old_token_and_accepts_replacement(self):
         calls = []

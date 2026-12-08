@@ -12,6 +12,8 @@ from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 
 from .const import (
     CLOUD_URL,
+    CLOUD_WRITE_CONFIRM_SECONDS,
+    CLOUD_WRITE_POLL_SECONDS,
     HTTP_REQUEST_ATTEMPTS,
     HTTP_REQUEST_TIMEOUT_SECONDS,
     HTTP_RETRY_DELAY_SECONDS,
@@ -35,6 +37,7 @@ class ShevLoggerAuthError(ShevLoggerError):
             "invalid_pairing": "The Home Assistant pairing code has expired or was already used",
             "invalid_cloud_grant": "The SmartShev cloud connection needs to be linked again",
             "device_access_denied": "This gateway no longer has SmartShev cloud access",
+            "control_required": "This SmartShev account can only view this gateway",
         }
         self.reason = reason if reason in messages else "auth_rejected"
         super().__init__(f"{messages[self.reason]} (HTTP {status})")
@@ -165,7 +168,8 @@ class ShevLoggerApi:
                 elif payload.get("error") == "missing_bearer":
                     reason = "missing_bearer"
                 elif payload.get("error") in (
-                    "invalid_pairing", "invalid_cloud_grant", "device_access_denied"
+                    "invalid_pairing", "invalid_cloud_grant", "device_access_denied",
+                    "control_required",
                 ):
                     reason = payload["error"]
             raise ShevLoggerAuthError(response.status, reason)
@@ -234,7 +238,12 @@ class ShevLoggerApi:
 
 
 class ShevLoggerCloudApi(ShevLoggerApi):
-    """Read-only connection to one gateway via the SmartShev cloud."""
+    """Connection to one gateway via the SmartShev cloud.
+
+    Settings are written through the server's command queue: the server checks
+    the account role and profile bounds, and a write succeeds only after the
+    gateway confirms it.
+    """
 
     def __init__(self, session: ClientSession, token: str = "") -> None:
         self._session = session
@@ -263,4 +272,42 @@ class ShevLoggerCloudApi(ShevLoggerApi):
         return result
 
     async def async_write(self, key: str, value: int | float) -> dict[str, Any]:
-        raise ShevLoggerConnectionError("SmartShev cloud integration is read-only")
+        # A write is never retried: a lost reply may already have queued it.
+        queued = await self._json_once(
+            "write", method="POST", json={"key": key, "value": value}
+        )
+        command_id = queued.get("commandId")
+        if not isinstance(command_id, int) or isinstance(command_id, bool):
+            raise ShevLoggerConnectionError("Invalid SmartShev command receipt")
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CLOUD_WRITE_CONFIRM_SECONDS
+        while loop.time() < deadline:
+            await asyncio.sleep(CLOUD_WRITE_POLL_SECONDS)
+            command = await self._json(f"commands/{command_id}")
+            status = command.get("status")
+            if status == "completed":
+                return {"ok": True, "commandId": command_id}
+            if status == "failed":
+                raise ShevLoggerConnectionError(
+                    str(command.get("error") or "The gateway rejected the value")
+                )
+        raise ShevLoggerConnectionError(
+            "The gateway has not confirmed the change yet; check the value later"
+        )
+
+    @staticmethod
+    async def _raise_for_status(response: ClientResponse) -> None:
+        # The server explains a rejected setting (bounds, active scenario,
+        # pending write); keep that safe, short reason for the user.
+        if response.status in (400, 409):
+            raw = await response.read()
+            try:
+                payload = json_module.loads(raw) if len(raw) <= 4096 else None
+            except (ValueError, UnicodeDecodeError):
+                payload = None
+            reason = payload.get("error") if isinstance(payload, dict) else None
+            raise ShevLoggerConnectionError(
+                reason[:200] if isinstance(reason, str) and reason
+                else f"HTTP {response.status}"
+            )
+        await ShevLoggerApi._raise_for_status(response)
