@@ -95,5 +95,31 @@
         "title": "Підключення шлюзу через LAN"
       }
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "outage_now": {
+        "name": "Відключення за графіком"
+      }
+    },
+    "calendar": {
+      "outage_schedule": {
+        "name": "Графік відключень"
+      }
+    },
+    "sensor": {
+      "next_outage": {
+        "name": "Наступне відключення"
+      },
+      "power_return": {
+        "name": "Світло повернеться"
+      },
+      "outage_hours_today": {
+        "name": "Без світла сьогодні"
+      },
+      "outage_hours_tomorrow": {
+        "name": "Без світла завтра"
+      }
+    }
   }
 }

@@ -44,6 +44,10 @@ class ShevLoggerConnectionError(ShevLoggerError):
     """The gateway cannot be reached or returned malformed data."""
 
 
+class ShevLoggerUnsupportedError(ShevLoggerConnectionError):
+    """The gateway firmware or server does not offer this endpoint yet."""
+
+
 def normalize_host(value: str) -> str:
     """Return only the hostname or IP entered by the user/discovery flow."""
     raw = value.strip()
@@ -91,7 +95,7 @@ class ShevLoggerApi:
                     json=json,
                     require_api_version=require_api_version,
                 )
-            except ShevLoggerAuthError:
+            except (ShevLoggerAuthError, ShevLoggerUnsupportedError):
                 raise
             except ShevLoggerConnectionError as error:
                 last_error = error
@@ -170,6 +174,9 @@ class ShevLoggerApi:
             raise ShevLoggerConnectionError(
                 "HTTP redirect refused; check the gateway address"
             )
+        if response.status == 404:
+            await response.read()
+            raise ShevLoggerUnsupportedError("HTTP 404")
         if response.status >= 400:
             await response.read()
             raise ShevLoggerConnectionError(f"HTTP {response.status}")
@@ -206,6 +213,10 @@ class ShevLoggerApi:
     async def async_get_state(self) -> dict[str, Any]:
         """Return the same canonical state document used by the mobile app."""
         return await self._json("state")
+
+    async def async_get_outages(self) -> dict[str, Any]:
+        """Return the outage queue the gateway holds (today and tomorrow)."""
+        return await self._json("outages")
 
     async def async_write(self, key: str, value: int | float) -> dict[str, Any]:
         """Write one profile parameter directly to the inverter."""

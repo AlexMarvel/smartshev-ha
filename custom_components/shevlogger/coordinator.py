@@ -47,12 +47,17 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
         self._entities = entities
         self._optional_signature: tuple[tuple[str, bool], ...] | None = None
         self.availability = AvailabilityTracker(AVAILABILITY_GRACE_SECONDS)
+        # Set when this firmware lacked an optional API (the outage schedule);
+        # a firmware update then reloads the entry to add those entities.
+        self.reload_on_firmware_change = False
+        self._firmware: str | None = None
 
     def prime(self, data: dict) -> None:
         """Seed the coordinator with the state already read during setup."""
         self._optional_signature = optional_presence_signature(
             self._entities, data
         )
+        self._firmware = (data.get("device") or {}).get("firmware")
         self.availability.record_snapshot(data)
         self.async_set_updated_data(data)
 
@@ -84,6 +89,10 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
             # A changed inverter profile means the entity catalogue changed.
             # Reload only once; setup will remember the new revision.
             self.meta_revision = data.get("metaRevision")
+            reload_required = True
+        firmware = (data.get("device") or {}).get("firmware")
+        if self.reload_on_firmware_change and firmware and firmware != self._firmware:
+            self.reload_on_firmware_change = False
             reload_required = True
         optional_signature = optional_presence_signature(self._entities, data)
         if optional_signature != self._optional_signature:

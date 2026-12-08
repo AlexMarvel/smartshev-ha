@@ -138,6 +138,23 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 API.HTTP_RETRY_DELAY_SECONDS = original_delay
 
+    async def test_outages_come_from_the_gateway_and_old_firmware_is_unsupported(self):
+        session = Session(200, b'{"apiVersion":1,"reason":"","days":[]}')
+        client = API.ShevLoggerApi(session, "192.168.1.20", "test-token")
+        self.assertEqual((await client.async_get_outages())["apiVersion"], 1)
+        self.assertEqual(session.calls[0][0], ("GET", "http://192.168.1.20/api/v1/outages"))
+        # Firmware without the endpoint answers 404: unsupported, not retried.
+        old = Session(404, b"")
+        with self.assertRaises(API.ShevLoggerUnsupportedError):
+            await API.ShevLoggerApi(old, "192.168.1.20", "test-token").async_get_outages()
+        self.assertEqual(len(old.calls), 1)
+        cloud = Session(200, b'{"apiVersion":1,"reason":"binding_missing","days":[]}')
+        await API.ShevLoggerCloudApi(cloud, "grant").async_get_outages()
+        self.assertEqual(
+            cloud.calls[0][0],
+            ("GET", "https://smartshev.pp.ua/api/v1/home-assistant/outages"),
+        )
+
     def test_host_normalization_accepts_local_ipv4_and_hostname(self):
         for raw, expected in (
             ("192.168.1.101", "192.168.1.101"),

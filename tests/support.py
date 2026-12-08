@@ -80,7 +80,8 @@ def load_integration():
             "homeassistant.const",
             CONF_HOST="host",
             Platform=SimpleNamespace(
-                NUMBER="number", SELECT="select", SENSOR="sensor", SWITCH="switch"
+                NUMBER="number", SELECT="select", SENSOR="sensor", SWITCH="switch",
+                BINARY_SENSOR="binary_sensor", CALENDAR="calendar",
             ),
         ),
         "homeassistant.helpers": module("homeassistant.helpers"),
@@ -116,6 +117,24 @@ def load_integration():
 API, FLOW = load_integration()
 
 
+class DataUpdateCoordinator:
+    def __class_getitem__(cls, item):
+        return cls
+
+    def __init__(self, hass, **kwargs):
+        self.hass = hass
+        self.data = None
+        self.last_update_success = True
+
+
+class CalendarEvent:
+    def __init__(self, *, start, end, summary, description=None):
+        self.start, self.end, self.summary, self.description = start, end, summary, description
+
+
+ENTITY_MODULES = {}
+
+
 def load_entity_platforms():
     """Load the actual entities with only Home Assistant framework boundaries doubled."""
     root = Path(__file__).resolve().parents[1] / "custom_components" / "shevlogger"
@@ -132,8 +151,14 @@ def load_entity_platforms():
 
     replacements = {
         name: package,
-        f"{name}.api": module(f"{name}.api", ShevLoggerError=Exception, ShevLoggerCloudApi=type("CloudApi", (), {})),
-        f"{name}.const": module(f"{name}.const", DOMAIN="shevlogger", CLOUD_URL="https://smartshev.pp.ua"),
+        f"{name}.api": module(
+            f"{name}.api", ShevLoggerError=Exception, ShevLoggerCloudApi=type("CloudApi", (), {}),
+            ShevLoggerApi=object, ShevLoggerAuthError=type("AuthError", (Exception,), {}),
+        ),
+        f"{name}.const": module(
+            f"{name}.const", DOMAIN="shevlogger", CLOUD_URL="https://smartshev.pp.ua",
+            OUTAGE_SCAN_INTERVAL_SECONDS=60,
+        ),
         f"{name}.coordinator": module(
             f"{name}.coordinator", ShevLoggerCoordinator=object
         ),
@@ -145,12 +170,21 @@ def load_entity_platforms():
         "homeassistant.components.number": module(
             "homeassistant.components.number", NumberEntity=type("NumberEntity", (), {})
         ),
+        "homeassistant.components.binary_sensor": module(
+            "homeassistant.components.binary_sensor",
+            BinarySensorEntity=type("BinarySensorEntity", (), {}),
+        ),
+        "homeassistant.components.calendar": module(
+            "homeassistant.components.calendar",
+            CalendarEntity=type("CalendarEntity", (), {}), CalendarEvent=CalendarEvent,
+        ),
         "homeassistant.config_entries": module(
             "homeassistant.config_entries", ConfigEntry=object
         ),
         "homeassistant.core": module("homeassistant.core", HomeAssistant=object),
         "homeassistant.exceptions": module(
-            "homeassistant.exceptions", HomeAssistantError=Exception
+            "homeassistant.exceptions", HomeAssistantError=Exception,
+            ConfigEntryAuthFailed=type("ConfigEntryAuthFailed", (Exception,), {}),
         ),
         "homeassistant.helpers": module("homeassistant.helpers"),
         "homeassistant.helpers.device_registry": module(
@@ -163,18 +197,24 @@ def load_entity_platforms():
             "homeassistant.helpers.entity_platform", AddEntitiesCallback=object
         ),
         "homeassistant.helpers.update_coordinator": module(
-            "homeassistant.helpers.update_coordinator", CoordinatorEntity=CoordinatorEntity
+            "homeassistant.helpers.update_coordinator", CoordinatorEntity=CoordinatorEntity,
+            DataUpdateCoordinator=DataUpdateCoordinator,
+            UpdateFailed=type("UpdateFailed", (Exception,), {}),
         ),
     }
     with patch.dict(sys.modules, replacements):
         loaded = {}
-        for part in ("sensor_metadata", "entity", "sensor", "number"):
+        for part in (
+            "sensor_metadata", "entity", "outages", "outage_coordinator",
+            "outage_entities", "sensor", "number", "binary_sensor", "calendar",
+        ):
             spec = importlib.util.spec_from_file_location(
                 f"{name}.{part}", root / f"{part}.py"
             )
             loaded[part] = importlib.util.module_from_spec(spec)
             sys.modules[spec.name] = loaded[part]
             spec.loader.exec_module(loaded[part])
+        ENTITY_MODULES.update(loaded)
         return loaded["sensor"], loaded["number"]
 
 

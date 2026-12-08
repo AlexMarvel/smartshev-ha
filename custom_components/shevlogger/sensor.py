@@ -13,6 +13,7 @@ from . import ShevLoggerRuntimeData
 from .const import DOMAIN
 from .coordinator import ShevLoggerCoordinator
 from .entity import ShevLoggerEntity
+from .outage_entities import OUTAGE_SENSOR_KEYS, OutageHoursSensor, OutageTimestampSensor
 from .sensor_metadata import resolve_sensor_metadata
 
 
@@ -22,6 +23,13 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     runtime: ShevLoggerRuntimeData = hass.data[DOMAIN][entry.entry_id]
+    if runtime.outage_coordinator is not None:
+        async_add_entities(
+            (OutageTimestamp if key in ("next_outage", "power_return") else OutageHours)(
+                runtime.outage_coordinator, runtime.info, key
+            )
+            for key in OUTAGE_SENSOR_KEYS
+        )
     async_add_entities(
         ShevLoggerSensor(runtime.coordinator, runtime.info, description)
         for description in runtime.entities
@@ -74,3 +82,11 @@ class ShevLoggerSensor(ShevLoggerEntity, SensorEntity):
             }.items()
             if value not in (None, "")
         }
+
+
+class OutageTimestamp(OutageTimestampSensor, SensorEntity):
+    """Next outage start or power return from the gateway's outage queue."""
+
+
+class OutageHours(OutageHoursSensor, SensorEntity):
+    """Hours without power today or tomorrow from the gateway's outage queue."""

@@ -11,9 +11,14 @@ from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .api import ShevLoggerApi, ShevLoggerAuthError, ShevLoggerCloudApi, ShevLoggerError
+from .api import (
+    ShevLoggerApi, ShevLoggerAuthError, ShevLoggerCloudApi, ShevLoggerError,
+    ShevLoggerUnsupportedError,
+)
 from .const import CONF_CLOUD_TOKEN, CONF_TOKEN, DOMAIN, PLATFORMS
 from .coordinator import ShevLoggerCoordinator
+from .outage_coordinator import ShevLoggerOutageCoordinator
+from .outages import OutageSchedule, parse_outages
 from .optional_entities import active_entities, entity_is_active, entity_platform
 
 
@@ -24,6 +29,8 @@ class ShevLoggerRuntimeData:
     info: dict[str, Any]
     entities: list[dict[str, Any]]
     coordinator: ShevLoggerCoordinator
+    # None when the gateway firmware (or server) has no outage API yet.
+    outage_coordinator: ShevLoggerOutageCoordinator | None = None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -50,6 +57,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     coordinator.prime(info)
     await coordinator.async_config_entry_first_refresh()
+
+    # The outage schedule is optional: a failed read never blocks telemetry,
+    # and firmware without the endpoint simply has no outage entities until
+    # it is updated (the coordinator reloads the entry on a firmware change).
+    outage_coordinator: ShevLoggerOutageCoordinator | None = None
+    outage_schedule: OutageSchedule | None = None
+    outages_supported = True
+    try:
+        outage_schedule = parse_outages(await api.async_get_outages())
+    except ShevLoggerUnsupportedError:
+        outages_supported = False
+    except ShevLoggerAuthError as error:
+        raise ConfigEntryAuthFailed(str(error)) from error
+    except (ShevLoggerError, ValueError):
+        outage_schedule = None
+    if outages_supported:
+        outage_coordinator = ShevLoggerOutageCoordinator(hass, entry, api)
+        if outage_schedule is not None:
+            outage_coordinator.async_set_updated_data(outage_schedule)
+    else:
+        coordinator.reload_on_firmware_change = True
 
     # Version 0.1 exposed writable parameters as read-only sensors. Remove
     # those obsolete registry entries before the native control entities are
@@ -82,6 +110,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         info=info,
         entities=active_entities(all_entities, info),
         coordinator=coordinator,
+        outage_coordinator=outage_coordinator,
     )
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

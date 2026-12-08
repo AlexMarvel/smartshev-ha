@@ -32,6 +32,21 @@ def option_value(value: str) -> int | float:
     return int(parsed) if parsed.is_integer() else parsed
 
 
+def gateway_device_info(info: dict[str, Any], api: Any) -> DeviceInfo:
+    """The one Home Assistant device every gateway entity belongs to."""
+    device = info["device"]
+    return DeviceInfo(
+        identifiers={(DOMAIN, str(device["id"]))},
+        name=str(device.get("name") or "SmartShev"),
+        manufacturer=str(device.get("manufacturer") or "SmartShev"),
+        model=str(device.get("model") or "SmartShev"),
+        sw_version=str(device.get("firmware") or ""),
+        configuration_url=(f"{CLOUD_URL}/account/devices/{device['id']}"
+                           if isinstance(api, ShevLoggerCloudApi)
+                           else f"http://{api.host}/"),
+    )
+
+
 class ShevLoggerEntity(CoordinatorEntity[ShevLoggerCoordinator]):
     """Base entity sharing identity, state and write behavior."""
 
@@ -49,16 +64,7 @@ class ShevLoggerEntity(CoordinatorEntity[ShevLoggerCoordinator]):
         self._description = description
         self._attr_unique_id = f"{device['id']}_{self._key}"
         self._attr_name = str(description.get("name") or self._key)
-        self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, str(device["id"]))},
-            name=str(device.get("name") or "SmartShev"),
-            manufacturer=str(device.get("manufacturer") or "SmartShev"),
-            model=str(device.get("model") or "SmartShev"),
-            sw_version=str(device.get("firmware") or ""),
-            configuration_url=(f"{CLOUD_URL}/account/devices/{device['id']}"
-                               if isinstance(coordinator.api, ShevLoggerCloudApi)
-                               else f"http://{coordinator.api.host}/"),
-        )
+        self._attr_device_info = gateway_device_info(info, coordinator.api)
 
     @property
     def raw_state(self) -> Any:

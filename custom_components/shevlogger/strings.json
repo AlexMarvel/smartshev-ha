@@ -95,5 +95,31 @@
         "title": "Connect the gateway over LAN"
       }
     }
+  },
+  "entity": {
+    "binary_sensor": {
+      "outage_now": {
+        "name": "Scheduled outage now"
+      }
+    },
+    "calendar": {
+      "outage_schedule": {
+        "name": "Outage schedule"
+      }
+    },
+    "sensor": {
+      "next_outage": {
+        "name": "Next outage"
+      },
+      "power_return": {
+        "name": "Power returns"
+      },
+      "outage_hours_today": {
+        "name": "Outage hours today"
+      },
+      "outage_hours_tomorrow": {
+        "name": "Outage hours tomorrow"
+      }
+    }
   }
 }
