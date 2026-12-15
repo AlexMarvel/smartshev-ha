@@ -170,6 +170,9 @@ def load_entity_platforms():
         "homeassistant.components.number": module(
             "homeassistant.components.number", NumberEntity=type("NumberEntity", (), {})
         ),
+        "homeassistant.components.select": module(
+            "homeassistant.components.select", SelectEntity=type("SelectEntity", (), {})
+        ),
         "homeassistant.components.binary_sensor": module(
             "homeassistant.components.binary_sensor",
             BinarySensorEntity=type("BinarySensorEntity", (), {}),
@@ -206,7 +209,7 @@ def load_entity_platforms():
         loaded = {}
         for part in (
             "sensor_metadata", "entity", "outages", "outage_coordinator",
-            "outage_entities", "sensor", "number", "binary_sensor", "calendar",
+            "outage_entities", "sensor", "number", "select", "binary_sensor", "calendar",
         ):
             spec = importlib.util.spec_from_file_location(
                 f"{name}.{part}", root / f"{part}.py"

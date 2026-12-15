@@ -151,3 +151,31 @@ def inferred_state_class(
     if device_class in MEASUREMENT_DEVICE_CLASSES:
         return "measurement"
     return None
+
+
+def _choice_number(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def lookup_option(options: dict[str, str], state: Any, raw: Any) -> str | None:
+    """The select option for a gateway reading of a profile lookup.
+
+    ``options`` maps each label to its register value. The register value the
+    gateway reports beside the label (``<key>_r``) decides: gateways on firmware
+    with the 23-byte label store cut longer labels, so their label text can
+    match no option. Without a register value the label or value text is used.
+    """
+    number = _choice_number(raw)
+    if number is not None:
+        for option, value in options.items():
+            if _choice_number(value) == number:
+                return option
+    text = str(state)
+    if text in options:
+        return text
+    return next((option for option, value in options.items() if value == text), None)

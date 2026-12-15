@@ -14,6 +14,7 @@ from . import ShevLoggerRuntimeData
 from .const import DOMAIN
 from .coordinator import ShevLoggerCoordinator
 from .entity import ShevLoggerEntity, option_value
+from .sensor_metadata import lookup_option
 
 
 async def async_setup_entry(
@@ -52,16 +53,9 @@ class ShevLoggerSelect(ShevLoggerEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        state = str(self.raw_state)
-        if state in self._values_by_option:
-            return state
-        return next(
-            (
-                option
-                for option, raw in self._values_by_option.items()
-                if raw == state
-            ),
-            None,
+        data = self.coordinator.data.get("data") or {}
+        return lookup_option(
+            self._values_by_option, self.raw_state, data.get(f"{self._key}_r")
         )
 
     async def async_select_option(self, option: str) -> None:
