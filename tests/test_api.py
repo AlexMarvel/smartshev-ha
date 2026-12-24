@@ -89,6 +89,33 @@ class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.reason, "control_required")
 
 
+class LocalWriteTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_write_waits_for_the_inverter_and_is_never_repeated(self):
+        done = Sequence((200, b'{"ok":true,"key":"soc","value":56}'))
+        result = await API.ShevLoggerApi(done, "192.168.1.20", "token").async_write("soc", 56)
+        self.assertTrue(result["ok"])
+        args, kwargs = done.calls[0]
+        self.assertEqual(args, ("POST", "http://192.168.1.20/api/v1/write"))
+        # The gateway may confirm a slow inverter for up to 45 s.
+        self.assertGreater(kwargs["timeout"].total, 45)
+
+        # The inverter may have taken the value even without a good reply.
+        for status, body in ((400, b'{"ok":false,"error":"not confirmed"}'), (502, b"")):
+            failed = Sequence((status, body), (200, b'{"ok":true}'))
+            with self.assertRaises(API.ShevLoggerConnectionError):
+                await API.ShevLoggerApi(failed, "192.168.1.20", "token").async_write("soc", 56)
+            self.assertEqual(len(failed.calls), 1)
+
+    async def test_reading_keeps_its_short_timeout_and_one_repeat(self):
+        session = Sequence((502, b""), (200, b'{"apiVersion":1,"data":{}}'))
+        delay = API.HTTP_RETRY_DELAY_SECONDS
+        API.HTTP_RETRY_DELAY_SECONDS = 0
+        self.addCleanup(setattr, API, "HTTP_RETRY_DELAY_SECONDS", delay)
+        await API.ShevLoggerApi(session, "192.168.1.20", "token").async_get_state()
+        self.assertEqual([call[1]["timeout"].total for call in session.calls],
+                         [API.HTTP_REQUEST_TIMEOUT_SECONDS] * 2)
+
+
 class ApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_cloud_pairing_uses_https_and_does_not_retry_one_time_codes(self):
         session = Session(502, b'')

@@ -17,6 +17,7 @@ from .const import (
     HTTP_REQUEST_ATTEMPTS,
     HTTP_REQUEST_TIMEOUT_SECONDS,
     HTTP_RETRY_DELAY_SECONDS,
+    HTTP_WRITE_TIMEOUT_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -115,13 +116,16 @@ class ShevLoggerApi:
         method: str = "GET",
         json: dict[str, Any] | None = None,
         require_api_version: bool = True,
+        timeout: float = HTTP_REQUEST_TIMEOUT_SECONDS,
     ) -> dict[str, Any]:
         try:
             async with self._session.request(
                 method,
                 f"{self._base_url}/{path}",
                 headers={"Authorization": f"Bearer {self._token}"},
-                timeout=ClientTimeout(total=HTTP_REQUEST_TIMEOUT_SECONDS),
+                timeout=ClientTimeout(
+                    total=timeout, sock_connect=HTTP_REQUEST_TIMEOUT_SECONDS
+                ),
                 json=json,
                 allow_redirects=False,
             ) as response:
@@ -224,11 +228,13 @@ class ShevLoggerApi:
 
     async def async_write(self, key: str, value: int | float) -> dict[str, Any]:
         """Write one profile parameter directly to the inverter."""
-        payload = await self._json(
+        # Never repeated: a lost or refused reply may already have changed it.
+        payload = await self._json_once(
             "write",
             method="POST",
             json={"key": key, "value": value},
             require_api_version=False,
+            timeout=HTTP_WRITE_TIMEOUT_SECONDS,
         )
         if payload.get("ok") is not True:
             raise ShevLoggerConnectionError(
