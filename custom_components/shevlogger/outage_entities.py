@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
+from homeassistant.components.sensor import SensorEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .entity import gateway_device_info
@@ -16,6 +17,9 @@ class ShevLoggerOutageEntity(CoordinatorEntity[ShevLoggerOutageCoordinator]):
     """Shared identity and freshness for every outage entity."""
 
     _attr_has_entity_name = True
+    # Four entities list the same windows. They are for dashboards; in the
+    # history Home Assistant would store every list again with each new state.
+    _unrecorded_attributes = frozenset({"windows", "today_windows", "tomorrow_windows"})
 
     def __init__(
         self,
@@ -36,11 +40,7 @@ class ShevLoggerOutageEntity(CoordinatorEntity[ShevLoggerOutageCoordinator]):
     def available(self) -> bool:
         # Expired, moved or missing data is unavailable, never a stale schedule.
         schedule = self.schedule
-        return (
-            getattr(self.coordinator, "last_update_success", True)
-            and schedule is not None
-            and schedule.usable(utcnow())
-        )
+        return super().available and schedule is not None and schedule.usable(utcnow())
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -48,7 +48,7 @@ class ShevLoggerOutageEntity(CoordinatorEntity[ShevLoggerOutageCoordinator]):
         return schedule.attributes(utcnow()) if schedule else {}
 
 
-class OutageTimestampSensor(ShevLoggerOutageEntity):
+class OutageTimestampSensor(ShevLoggerOutageEntity, SensorEntity):
     """Start of the next outage, or when power is due back."""
 
     _attr_device_class = "timestamp"
@@ -87,7 +87,7 @@ class OutageTimestampSensor(ShevLoggerOutageEntity):
         )}
 
 
-class OutageHoursSensor(ShevLoggerOutageEntity):
+class OutageHoursSensor(ShevLoggerOutageEntity, SensorEntity):
     """Total time without power on today's or tomorrow's schedule."""
 
     _attr_device_class = "duration"

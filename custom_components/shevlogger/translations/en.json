@@ -21,11 +21,11 @@
       "token_required": "Paste this gateway's LAN token from SmartShev.",
       "wrong_device": "A different gateway answered at this address. Settings were not changed.",
       "invalid_pairing": "This code expired or was already used. Create a new code.",
-      "device_access_denied": "This gateway is no longer available via the cloud.",
       "cloud_unreachable": "Could not reach SmartShev Cloud.",
       "invalid_cloud_grant": "Link the cloud connection again.",
       "account_link_expired": "The link expired. Open the new SmartShev link above.",
       "account_link_pending": "Confirm the connection in SmartShev and then continue here.",
+      "account_without_gateway": "This SmartShev account has no cloud access to this gateway. Sign in to another account, or check the Full plan and remote access.",
       "invalid_local_address": "Enter the gateway’s private IPv4 address or its suggested local hostname."
     },
     "step": {
@@ -86,6 +86,10 @@
           "token": "LAN access token"
         }
       },
+      "reauth_cloud": {
+        "title": "Restore access to the gateway",
+        "description": "The connection to SmartShev Cloud is no longer valid. Continue to sign in to SmartShev again. Do not delete the integration: sensors and automations are preserved."
+      },
       "lan": {
         "data": {
           "host": "IP address or hostname",
@@ -108,6 +112,9 @@
       }
     },
     "sensor": {
+      "gateway_firmware": {
+        "name": "Gateway firmware version"
+      },
       "next_outage": {
         "name": "Next outage"
       },
@@ -121,5 +128,18 @@
         "name": "Outage hours tomorrow"
       }
     }
+  },
+  "exceptions": {
+    "setting_refused": {
+      "message": "Could not change “{name}”: {reason}"
+    },
+    "setting_unconfirmed": {
+      "message": "The gateway has not confirmed the change of “{name}” yet. Check the value later."
+    }
+  },
+  "common": {
+    "outage_event": "Power outage",
+    "outage_event_queue": "Queue {queue}",
+    "outage_event_preliminary": "Preliminary schedule, not confirmed yet."
   }
 }

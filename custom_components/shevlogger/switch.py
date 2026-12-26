@@ -38,7 +38,8 @@ class ShevLoggerSwitch(ShevLoggerEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        value = parse_numeric(self.raw_state)
+        number = self.register_state
+        value = parse_numeric(self.raw_state if number is None else number)
         return None if value is None else value != 0
 
     async def async_turn_on(self, **kwargs: Any) -> None:

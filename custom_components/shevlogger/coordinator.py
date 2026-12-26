@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 import logging
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import ShevLoggerApi, ShevLoggerAuthError, ShevLoggerError
@@ -43,6 +45,8 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
             )),
         )
         self.api = api
+        # The gateway and the server take one setting at a time.
+        self.write_lock = asyncio.Lock()
         self.meta_revision = meta_revision
         self._entities = entities
         self._optional_signature: tuple[tuple[str, bool], ...] | None = None
@@ -63,8 +67,12 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
 
     @property
     def data_available(self) -> bool:
-        """Keep entities stable through bounded LAN/Modbus interruptions."""
-        return self.availability.data_fresh()
+        """Keep entities stable through bounded LAN/Modbus interruptions.
+
+        Home Assistant stops polling after a refused key, so nothing would
+        refresh or expire the last reading on screen.
+        """
+        return self.last_update_success and self.availability.data_fresh()
 
     async def _async_update_data(self) -> dict:
         try:
@@ -72,7 +80,6 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
         except ShevLoggerAuthError as error:
             raise ConfigEntryAuthFailed(str(error)) from error
         except ShevLoggerError as error:
-            self.availability.record_http_failure()
             if self.data and self.availability.data_fresh():
                 _LOGGER.debug(
                     "ShevLogger update interrupted; retaining the last snapshot "
@@ -91,9 +98,18 @@ class ShevLoggerCoordinator(DataUpdateCoordinator[dict]):
             self.meta_revision = data.get("metaRevision")
             reload_required = True
         firmware = (data.get("device") or {}).get("firmware")
-        if self.reload_on_firmware_change and firmware and firmware != self._firmware:
-            self.reload_on_firmware_change = False
-            reload_required = True
+        if firmware and firmware != self._firmware:
+            # Home Assistant reads device details only while adding entities, so
+            # the device page would keep the version from before the update.
+            self._firmware = firmware
+            dr.async_get(self.hass).async_get_or_create(
+                config_entry_id=self.config_entry.entry_id,
+                identifiers={(DOMAIN, str(data["device"]["id"]))},
+                sw_version=str(firmware),
+            )
+            if self.reload_on_firmware_change:
+                self.reload_on_firmware_change = False
+                reload_required = True
         optional_signature = optional_presence_signature(self._entities, data)
         if optional_signature != self._optional_signature:
             # Optional BMS/PACK entities are rebuilt only when the inverter

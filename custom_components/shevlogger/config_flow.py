@@ -96,6 +96,16 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input=None) -> ConfigFlowResult:
         return self.async_show_menu(step_id="user", menu_options=["account", "lan"])
 
+    async def _sign_in_failed(
+        self, reason: str, error: str = "cloud_unreachable"
+    ) -> ConfigFlowResult:
+        """Close a window the owner opened, but keep the recovery prompt."""
+        if self._cloud_recovery != "reauth_successful":
+            return self.async_abort(reason=reason)
+        # An aborted prompt would not return before a reload.
+        self._account_link = None
+        return await self.async_step_reauth_cloud(errors={"base": error})
+
     async def async_step_account(self, user_input=None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         client = ShevLoggerAccountLink(async_get_clientsession(self.hass))
@@ -105,7 +115,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ShevLoggerAuthError:
                 self._account_link = None
                 errors["base"] = "account_link_expired"
-            except ShevLoggerConnectionError:
+            except ShevLoggerError:
                 errors["base"] = "cloud_unreachable"
             else:
                 if payload.get("pending") is True:
@@ -113,7 +123,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 else:
                     ticket, devices = payload.get("ticket"), payload.get("devices")
                     if not isinstance(ticket, str) or not ticket or not isinstance(devices, list):
-                        return self.async_abort(reason="cloud_link_failed")
+                        return await self._sign_in_failed("cloud_link_failed")
                     self._account_link = None
                     self._account_devices = {
                         device["id"]: (
@@ -127,13 +137,17 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         and (device.get("lan") is True or device.get("cloud") is True)
                     }
                     if not self._account_devices:
-                        return self.async_abort(reason="no_account_gateways")
+                        return await self._sign_in_failed(
+                            "no_account_gateways", "account_without_gateway"
+                        )
                     self._account_ticket = ticket
                     if self._cloud_recovery:
                         entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
                         device = self._account_devices.get(entry.unique_id) if entry else None
                         if not device or "cloud" not in device[1]:
-                            return self.async_abort(reason="cloud_link_failed")
+                            return await self._sign_in_failed(
+                                "cloud_link_failed", "account_without_gateway"
+                            )
                         self._account_device = entry.unique_id
                         return await self.async_step_account_cloud()
                     return await self.async_step_account_device()
@@ -146,7 +160,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     raise ShevLoggerConnectionError("Invalid SmartShev login link")
                 self._account_link = (code, approval)
             except ShevLoggerError:
-                return self.async_abort(reason="account_link_unavailable")
+                return await self._sign_in_failed("account_link_unavailable")
         return self.async_show_form(
             step_id="account", data_schema=vol.Schema({}), errors=errors,
             description_placeholders={
@@ -192,7 +206,7 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         try:
             token = await self._claim_account_credential("cloud")
         except ShevLoggerError:
-            return self.async_abort(reason="cloud_link_failed")
+            return await self._sign_in_failed("cloud_link_failed")
         if entry is not None:
             if self.hass.config_entries.async_get_entry(entry.entry_id) is not entry or entry.data != original_data:
                 return self.async_abort(reason="entry_changed")
@@ -293,6 +307,18 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Require a freshly entered token and allow correcting the address."""
         return await self._update_connection("reauth_confirm", user_input)
 
+    async def async_step_reauth_cloud(
+        self,
+        user_input: dict[str, Any] | None = None,
+        errors: dict[str, str] | None = None,
+    ) -> ConfigFlowResult:
+        """Wait for the owner: a SmartShev login link lives only five minutes."""
+        if user_input is not None:
+            return await self.async_step_account()
+        return self.async_show_form(
+            step_id="reauth_cloud", data_schema=vol.Schema({}), errors=errors or {}
+        )
+
     async def _update_connection(
         self, step_id: str, user_input: dict[str, Any] | None
     ) -> ConfigFlowResult:
@@ -304,9 +330,10 @@ class ShevLoggerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not entry.unique_id:
             return self.async_abort(reason="missing_identity")
         if CONF_CLOUD_TOKEN in entry.data:
-            self._cloud_recovery = (
-                "reauth_successful" if step_id == "reauth_confirm" else "reconfigure_successful"
-            )
+            if step_id == "reauth_confirm":
+                self._cloud_recovery = "reauth_successful"
+                return await self.async_step_reauth_cloud()
+            self._cloud_recovery = "reconfigure_successful"
             return await self.async_step_account()
 
         errors: dict[str, str] = {}

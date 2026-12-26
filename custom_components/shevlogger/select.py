@@ -53,9 +53,8 @@ class ShevLoggerSelect(ShevLoggerEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        data = self.coordinator.data.get("data") or {}
         return lookup_option(
-            self._values_by_option, self.raw_state, data.get(f"{self._key}_r")
+            self._values_by_option, self.raw_state, self.register_state
         )
 
     async def async_select_option(self, option: str) -> None:

@@ -1,22 +1,11 @@
+import json
 import unittest
+from types import SimpleNamespace
 
-from aiohttp import ClientSession, web
-from support import API
-
-
-class Response:
-    def __init__(self, status, payload):
-        self.status = status
-        self.payload = payload
-
-    async def read(self):
-        return self.payload
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        return False
+from aiohttp import (
+    ClientConnectorError, ClientSession, ConnectionTimeoutError, ServerDisconnectedError, web,
+)
+from support import API, Response
 
 
 class Session:
@@ -30,15 +19,70 @@ class Session:
 
 
 class Sequence:
-    """Answers each request with the next scripted (status, payload)."""
+    """Answers each request with the next scripted (status, payload) or network error."""
 
-    def __init__(self, *responses):
-        self.responses = [Response(status, payload) for status, payload in responses]
+    def __init__(self, *answers):
+        self.answers = list(answers)
         self.calls = []
 
     def request(self, *args, **kwargs):
         self.calls.append((args, kwargs))
-        return self.responses.pop(0)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Response(*answer)
+
+    def methods(self):
+        return [args[0] for args, _ in self.calls]
+
+
+class CatalogueTests(unittest.IsolatedAsyncioTestCase):
+    """The gateway pages its catalogue and shortens the pages when memory is low."""
+
+    async def read(self, answer):
+        cursors = []
+
+        def request(method, url, **kwargs):
+            cursors.append(int(url.rsplit("cursor=", 1)[1]))
+            page = {"apiVersion": 1, "metaRevision": 3, **answer(cursors[-1])}
+            return Response(200, json.dumps(page).encode())
+
+        session = Session(200, b"")
+        session.request = request
+        schema = await API.ShevLoggerApi(session, "192.168.1.20", "token").async_get_schema()
+        return [entity["key"] for entity in schema["entities"]], cursors
+
+    async def test_a_large_profile_is_complete_even_in_the_shortest_pages(self):
+        def answer(cursor, total=400, page=8):
+            end = min(cursor + page, total)
+            return {
+                "entities": [{"key": f"sensor_{index}"} for index in range(cursor, end)],
+                "cursor": cursor, "nextCursor": end, "done": end >= total, "total": total,
+            }
+
+        keys, cursors = await self.read(answer)
+        self.assertEqual(keys, [f"sensor_{index}" for index in range(400)])
+        self.assertEqual(cursors, list(range(0, 400, 8)))
+
+    async def test_a_broken_page_ends_the_attempt_instead_of_reading_forever(self):
+        for page in (
+            {"nextCursor": 0, "total": 400},
+            {"nextCursor": None, "total": 400},
+            {"nextCursor": 401, "total": 400},
+            {"nextCursor": 8, "total": None},
+            {"nextCursor": 8},
+        ):
+            with self.subTest(page=page):
+                reads = []
+
+                def answer(cursor):
+                    reads.append(cursor)
+                    self.assertLess(len(reads), 20, "the catalogue is read forever")
+                    return {"entities": [], "done": False, **page}
+
+                with self.assertRaisesRegex(API.ShevLoggerConnectionError, "Invalid entity cursor"):
+                    await self.read(answer)
+                self.assertEqual(reads, [0])
 
 
 class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
@@ -83,10 +127,88 @@ class CloudWriteTests(unittest.IsolatedAsyncioTestCase):
             await API.ShevLoggerCloudApi(lost, "grant", "SL-TEST").async_write("soc", 56)
         self.assertEqual(len(lost.calls), 1)
 
-        viewer = Sequence((403, b'{"error":"control_required"}'))
-        with self.assertRaises(API.ShevLoggerAuthError) as raised:
+        viewer = Sequence((403, b'{"error":"device control permission required",'
+                                b'"code":"device_control_required"}'))
+        with self.assertRaisesRegex(API.ShevLoggerError, "control permission required") as raised:
             await API.ShevLoggerCloudApi(viewer, "grant", "SL-TEST").async_write("soc", 56)
-        self.assertEqual(raised.exception.reason, "control_required")
+        self.assertNotIsInstance(raised.exception, API.ShevLoggerAuthError)
+        self.assertEqual(len(viewer.calls), 1)
+
+    receipt = (202, b'{"apiVersion":1,"ok":true,"commandId":9}')
+
+    async def test_a_lost_receipt_leaves_the_setting_unconfirmed(self):
+        # The server may have queued the setting before the link broke.
+        for lost in (TimeoutError(), ServerDisconnectedError()):
+            with self.subTest(lost=lost):
+                session = Sequence(lost)
+                with self.assertRaises(API.ShevLoggerNoAnswerError):
+                    await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_write("soc", 56)
+                self.assertEqual(session.methods(), ["POST"])
+
+    async def test_a_failed_status_request_is_not_an_answer_about_the_setting(self):
+        session = Sequence(
+            self.receipt, TimeoutError(), (502, b""), ServerDisconnectedError(),
+            (404, b'{"error":"command not found"}'),
+            (200, b'{"apiVersion":1,"status":"delivered"}'), TimeoutError(),
+            (200, b'{"apiVersion":1,"status":"completed"}'),
+        )
+        result = await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_write("soc", 56)
+        self.assertEqual(result, {"ok": True, "commandId": 9})
+        self.assertEqual(session.methods(), ["POST"] + ["GET"] * 7)
+
+    async def test_the_wait_without_any_status_ends_at_the_deadline(self):
+        wait = API.CLOUD_WRITE_CONFIRM_SECONDS
+        API.CLOUD_WRITE_CONFIRM_SECONDS = 0.05
+        self.addCleanup(setattr, API, "CLOUD_WRITE_CONFIRM_SECONDS", wait)
+        session = Sequence(self.receipt)
+        reply = session.request
+        session.request = lambda *args, **kwargs: (
+            reply(*args, **kwargs) if args[0] == "POST" else Response(502, b"")
+        )
+        with self.assertRaises(API.ShevLoggerNoAnswerError):
+            await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_write("soc", 56)
+        self.assertEqual(session.methods(), ["POST"])
+
+    async def test_a_refused_key_ends_the_wait_at_once(self):
+        for refusal, text in (
+            ((401, b'{"error":"invalid_cloud_grant"}'), "needs to be linked again"),
+            ((403, b'{"error":"device_access_denied"}'), "no longer has SmartShev cloud access"),
+        ):
+            with self.subTest(refusal=refusal):
+                session = Sequence(self.receipt, refusal)
+                with self.assertRaisesRegex(API.ShevLoggerError, text):
+                    await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_write("soc", 56)
+                self.assertEqual(session.methods(), ["POST", "GET"])
+
+
+class CloudAccessTests(unittest.IsolatedAsyncioTestCase):
+    """The server answers 401 for a bad key and 403 for a good key without access."""
+
+    async def refusal(self, status, body):
+        session = Sequence((status, body), (status, body))
+        with self.assertRaises(API.ShevLoggerError) as raised:
+            await API.ShevLoggerCloudApi(session, "grant", "SL-TEST").async_get_state()
+        self.assertEqual(len(session.calls), 1)
+        return raised.exception
+
+    async def test_a_revoked_key_needs_a_new_login(self):
+        error = await self.refusal(401, b'{"error":"invalid_cloud_grant"}')
+        self.assertIsInstance(error, API.ShevLoggerAuthError)
+        self.assertEqual(error.reason, "invalid_cloud_grant")
+
+    async def test_ended_access_is_no_reason_to_replace_a_valid_key(self):
+        # Full ended, remote access is off or the share was removed: the same
+        # key works again as soon as the access returns.
+        error = await self.refusal(403, b'{"error":"device_access_denied"}')
+        self.assertNotIsInstance(error, API.ShevLoggerAuthError)
+        self.assertEqual(str(error), "This gateway no longer has SmartShev cloud access")
+
+    async def test_an_unexplained_refusal_shows_only_its_status(self):
+        for body in (b"<html>private-secret</html>", b"\xff", b"[]", b"x" * 5000):
+            with self.subTest(body=body[:20]):
+                error = await self.refusal(403, body)
+                self.assertNotIsInstance(error, API.ShevLoggerAuthError)
+                self.assertEqual(str(error), "HTTP 403")
 
 
 class LocalWriteTests(unittest.IsolatedAsyncioTestCase):
@@ -105,6 +227,64 @@ class LocalWriteTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(API.ShevLoggerConnectionError):
                 await API.ShevLoggerApi(failed, "192.168.1.20", "token").async_write("soc", 56)
             self.assertEqual(len(failed.calls), 1)
+
+    async def refused(self, status, body):
+        session = Sequence((status, body))
+        with self.assertRaises(API.ShevLoggerConnectionError) as raised:
+            await API.ShevLoggerApi(session, "192.168.1.20", "token").async_write("soc", 56)
+        self.assertEqual(len(session.calls), 1)
+        return str(raised.exception)
+
+    async def test_a_refused_setting_carries_the_reason_of_the_gateway(self):
+        for status, body, reason in (
+            (400, b'{"error":"out of range"}', "out of range"),
+            (400, b'{"ok":false,"key":"soc","raw":0,"value":56,'
+                  b'"error":"inverter setting readback did not confirm value"}',
+             "inverter setting readback did not confirm value"),
+            (503, b'{"error":"write_queue_timeout"}', "write_queue_timeout"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(await self.refused(status, body), reason)
+        self.assertEqual(await self.refused(400, b'{"error":"' + b"x" * 900 + b'"}'), "x" * 200)
+
+    async def test_a_refusal_without_a_reason_shows_only_its_status(self):
+        for body in (
+            b"", b"<html>private-secret</html>", b"\xff", b"[]", b'{"error":""}',
+            b'{"error":["private-secret"]}', b'{"error":"' + b"x" * 5000 + b'"}',
+        ):
+            with self.subTest(body=body[:30]):
+                self.assertEqual(await self.refused(400, body), "HTTP 400")
+
+    async def test_a_lost_answer_leaves_the_setting_unconfirmed(self):
+        # The gateway took the request, so the inverter may hold the new value.
+        for lost in (TimeoutError(), ServerDisconnectedError(), (200, b'{"ok":')):
+            with self.subTest(lost=lost):
+                session = Sequence(lost)
+                with self.assertRaises(API.ShevLoggerNoAnswerError):
+                    await API.ShevLoggerApi(session, "192.168.1.20", "token").async_write("soc", 56)
+                self.assertEqual(session.methods(), ["POST"])
+
+    async def test_a_gateway_out_of_reach_got_no_setting(self):
+        target = SimpleNamespace(host="192.168.1.20", port=80, ssl=True)
+        for error, text in (
+            (ClientConnectorError(target, OSError(113, "No route to host")), "Cannot connect to host"),
+            (ConnectionTimeoutError("Connection timeout to host 192.168.1.20"), "Connection timeout"),
+        ):
+            with self.subTest(error=error):
+                session = Sequence(error)
+                with self.assertRaisesRegex(API.ShevLoggerConnectionError, text) as raised:
+                    await API.ShevLoggerApi(session, "192.168.1.20", "token").async_write("soc", 56)
+                self.assertNotIsInstance(raised.exception, API.ShevLoggerNoAnswerError)
+                self.assertEqual(session.methods(), ["POST"])
+
+    async def test_a_silent_gateway_is_explained_in_the_log(self):
+        delay = API.HTTP_RETRY_DELAY_SECONDS
+        API.HTTP_RETRY_DELAY_SECONDS = 0
+        self.addCleanup(setattr, API, "HTTP_RETRY_DELAY_SECONDS", delay)
+        session = Sequence(TimeoutError(), TimeoutError())
+        with self.assertRaises(API.ShevLoggerConnectionError) as raised:
+            await API.ShevLoggerApi(session, "192.168.1.20", "token").async_get_state()
+        self.assertEqual(str(raised.exception), "No answer in time")
 
     async def test_reading_keeps_its_short_timeout_and_one_repeat(self):
         session = Sequence((502, b""), (200, b'{"apiVersion":1,"data":{}}'))
@@ -165,6 +345,8 @@ class ApiTests(unittest.IsolatedAsyncioTestCase):
         for status, code, reason in (
             (401, "missing_bearer", "missing_bearer"),
             (403, "credential_mismatch", "invalid_auth"),
+            # The gateway's word for a wrong key since October 2026.
+            (403, "access_denied", "invalid_auth"),
         ):
             payload = ('{"error":"' + code + '","token":"private-secret"}').encode()
             with self.assertRaises(API.ShevLoggerAuthError) as caught:

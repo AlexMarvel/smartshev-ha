@@ -8,9 +8,8 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .api import ShevLoggerError
+from .api import ShevLoggerCloudApi, ShevLoggerError, ShevLoggerNoAnswerError
 from .const import CLOUD_URL, DOMAIN
-from .api import ShevLoggerCloudApi
 from .coordinator import ShevLoggerCoordinator
 
 
@@ -39,7 +38,7 @@ def gateway_device_info(info: dict[str, Any], api: Any) -> DeviceInfo:
         identifiers={(DOMAIN, str(device["id"]))},
         name=str(device.get("name") or "SmartShev"),
         manufacturer=str(device.get("manufacturer") or "SmartShev"),
-        model=str(device.get("model") or "SmartShev"),
+        model=str(device.get("inverterModel") or device.get("model") or "SmartShev"),
         sw_version=str(device.get("firmware") or ""),
         configuration_url=(f"{CLOUD_URL}/account/devices/{device['id']}"
                            if isinstance(api, ShevLoggerCloudApi)
@@ -72,6 +71,11 @@ class ShevLoggerEntity(CoordinatorEntity[ShevLoggerCoordinator]):
         return (self.coordinator.data.get("data") or {}).get(self._key)
 
     @property
+    def register_state(self) -> Any:
+        """Return the number the gateway sends beside a value shown as a label."""
+        return (self.coordinator.data.get("data") or {}).get(f"{self._key}_r")
+
+    @property
     def available(self) -> bool:
         return (
             self.coordinator.data_available
@@ -79,11 +83,15 @@ class ShevLoggerEntity(CoordinatorEntity[ShevLoggerCoordinator]):
         )
 
     async def async_write_value(self, value: int | float) -> None:
-        """Write a value and immediately refresh all sibling entities."""
+        """Write a value in turn and immediately refresh all sibling entities."""
         try:
-            await self.coordinator.api.async_write(self._key, value)
+            async with self.coordinator.write_lock:
+                await self.coordinator.api.async_write(self._key, value)
         except ShevLoggerError as error:
+            lost = isinstance(error, ShevLoggerNoAnswerError)
             raise HomeAssistantError(
-                f"Не вдалося змінити {self._attr_name}: {error}"
+                translation_domain=DOMAIN,
+                translation_key="setting_unconfirmed" if lost else "setting_refused",
+                translation_placeholders={"name": self._attr_name, "reason": str(error)},
             ) from error
         await self.coordinator.async_request_refresh()

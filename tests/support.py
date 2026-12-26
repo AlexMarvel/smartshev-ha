@@ -1,17 +1,64 @@
 """Small HA boundary doubles; integration code and voluptuous run unchanged.
 
 These tests run on Windows without a Home Assistant installation. Framework
-entry/update calls mirror the public 2024.8 signatures (not newer-only helpers).
+entry/update calls mirror the signatures of the oldest supported release, named
+in hacs.json (not newer-only helpers).
 They test our flow decisions, not the Home Assistant frontend or registries.
 """
 
+import importlib
 import importlib.util
+import json
 import sys
+from functools import cache
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import voluptuous as vol
+
+INTEGRATION = Path(__file__).resolve().parents[1] / "custom_components" / "shevlogger"
+
+
+def translation(language):
+    path = INTEGRATION / "translations" / f"{language}.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def cached_translations(hass, language, category, integration):
+    """Texts by their flat name; Home Assistant puts English where one is missing."""
+    texts = dict(translation("en")[category])
+    if (INTEGRATION / "translations" / f"{language}.json").exists():
+        texts.update(translation(language)[category])
+    return {f"component.{integration}.{category}.{key}": text for key, text in texts.items()}
+
+
+class Response:
+    """One HTTP answer, as aiohttp hands it to the client."""
+
+    def __init__(self, status, payload):
+        self.status = status
+        self.payload = payload
+
+    async def read(self):
+        return self.payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class HomeAssistantError(Exception):
+    """The interface shows the translated text; the log gets the English one."""
+
+    def __init__(self, *args, translation_domain=None, translation_key=None,
+                 translation_placeholders=None):
+        super().__init__(*args)
+        self.translation_domain = translation_domain
+        self.translation_key = translation_key
+        self.translation_placeholders = translation_placeholders
 
 
 class FlowAbort(Exception):
@@ -43,7 +90,7 @@ class ConfigFlow:
         return {"type": "create_entry", "title": title, "data": data}
 
     def async_update_reload_and_abort(self, entry, *, data, reason):
-        # Deliberately accepts only the API parameters supported in HA 2024.8.
+        # Deliberately accepts only parameters of the oldest supported release.
         entry.data = data
         self.hass.updates.append(entry.entry_id)
         self.hass.reloads.append(entry.entry_id)
@@ -64,8 +111,18 @@ def module(name, **attrs):
     return result
 
 
+HA_CONST = module(
+    "homeassistant.const",
+    CONF_HOST="host",
+    Platform=SimpleNamespace(
+        NUMBER="number", SELECT="select", SENSOR="sensor", SWITCH="switch",
+        BINARY_SENSOR="binary_sensor", CALENDAR="calendar",
+    ),
+)
+
+
 def load_integration():
-    root = Path(__file__).resolve().parents[1] / "custom_components" / "shevlogger"
+    root = INTEGRATION
     name = "_shevlogger_flow_tests"
     package = module(name)
     package.__path__ = [str(root)]
@@ -76,14 +133,7 @@ def load_integration():
         name: package,
         "homeassistant": module("homeassistant", config_entries=entries),
         "homeassistant.config_entries": entries,
-        "homeassistant.const": module(
-            "homeassistant.const",
-            CONF_HOST="host",
-            Platform=SimpleNamespace(
-                NUMBER="number", SELECT="select", SENSOR="sensor", SWITCH="switch",
-                BINARY_SENSOR="binary_sensor", CALENDAR="calendar",
-            ),
-        ),
+        "homeassistant.const": HA_CONST,
         "homeassistant.helpers": module("homeassistant.helpers"),
         "homeassistant.helpers.aiohttp_client": module(
             "homeassistant.helpers.aiohttp_client",
@@ -123,8 +173,45 @@ class DataUpdateCoordinator:
 
     def __init__(self, hass, **kwargs):
         self.hass = hass
+        self.config_entry = kwargs.get("config_entry")
+        self.update_interval = kwargs["update_interval"]
         self.data = None
         self.last_update_success = True
+
+    def async_set_updated_data(self, data):
+        self.data = data
+
+    async def async_config_entry_first_refresh(self):
+        self.data = await self._async_update_data()
+
+
+class DeviceRegistry:
+    """One device per identifier; only the details that are passed change."""
+
+    def __init__(self):
+        self.devices = {}
+
+    def async_get_or_create(self, *, config_entry_id, identifiers, **details):
+        [identifier] = identifiers
+        self.devices.setdefault((config_entry_id, identifier), {}).update(details)
+
+
+class SensorEntity:
+    """Home Assistant reads the properties; by default they return `_attr_*`."""
+
+    _attr_native_unit_of_measurement = _attr_device_class = _attr_state_class = None
+
+    @property
+    def native_unit_of_measurement(self):
+        return self._attr_native_unit_of_measurement
+
+    @property
+    def device_class(self):
+        return self._attr_device_class
+
+    @property
+    def state_class(self):
+        return self._attr_state_class
 
 
 class CalendarEvent:
@@ -135,12 +222,10 @@ class CalendarEvent:
 ENTITY_MODULES = {}
 
 
+@cache
 def load_entity_platforms():
-    """Load the actual entities with only Home Assistant framework boundaries doubled."""
-    root = Path(__file__).resolve().parents[1] / "custom_components" / "shevlogger"
+    """Load the whole integration with only Home Assistant framework boundaries doubled."""
     name = "_shevlogger_entity_tests"
-    package = module(name, ShevLoggerRuntimeData=object)
-    package.__path__ = [str(root)]
 
     class CoordinatorEntity:
         def __class_getitem__(cls, item):
@@ -149,29 +234,25 @@ def load_entity_platforms():
         def __init__(self, coordinator):
             self.coordinator = coordinator
 
+        @property
+        def available(self):
+            return self.coordinator.last_update_success
+
     replacements = {
-        name: package,
-        f"{name}.api": module(
-            f"{name}.api", ShevLoggerError=Exception, ShevLoggerCloudApi=type("CloudApi", (), {}),
-            ShevLoggerApi=object, ShevLoggerAuthError=type("AuthError", (Exception,), {}),
-        ),
-        f"{name}.const": module(
-            f"{name}.const", DOMAIN="shevlogger", CLOUD_URL="https://smartshev.pp.ua",
-            OUTAGE_SCAN_INTERVAL_SECONDS=60,
-        ),
-        f"{name}.coordinator": module(
-            f"{name}.coordinator", ShevLoggerCoordinator=object
-        ),
         "homeassistant": module("homeassistant"),
+        "homeassistant.const": HA_CONST,
         "homeassistant.components": module("homeassistant.components"),
         "homeassistant.components.sensor": module(
-            "homeassistant.components.sensor", SensorEntity=type("SensorEntity", (), {})
+            "homeassistant.components.sensor", SensorEntity=SensorEntity
         ),
         "homeassistant.components.number": module(
             "homeassistant.components.number", NumberEntity=type("NumberEntity", (), {})
         ),
         "homeassistant.components.select": module(
             "homeassistant.components.select", SelectEntity=type("SelectEntity", (), {})
+        ),
+        "homeassistant.components.switch": module(
+            "homeassistant.components.switch", SwitchEntity=type("SwitchEntity", (), {})
         ),
         "homeassistant.components.binary_sensor": module(
             "homeassistant.components.binary_sensor",
@@ -186,18 +267,33 @@ def load_entity_platforms():
         ),
         "homeassistant.core": module("homeassistant.core", HomeAssistant=object),
         "homeassistant.exceptions": module(
-            "homeassistant.exceptions", HomeAssistantError=Exception,
+            "homeassistant.exceptions", HomeAssistantError=HomeAssistantError,
             ConfigEntryAuthFailed=type("ConfigEntryAuthFailed", (Exception,), {}),
+            ConfigEntryNotReady=type("ConfigEntryNotReady", (Exception,), {}),
         ),
         "homeassistant.helpers": module("homeassistant.helpers"),
+        "homeassistant.helpers.aiohttp_client": module(
+            "homeassistant.helpers.aiohttp_client",
+            async_get_clientsession=lambda hass: hass.session,
+        ),
         "homeassistant.helpers.device_registry": module(
-            "homeassistant.helpers.device_registry", DeviceInfo=dict
+            "homeassistant.helpers.device_registry", DeviceInfo=dict,
+            async_get=lambda hass: hass.device_registry,
+        ),
+        "homeassistant.helpers.entity_registry": module(
+            "homeassistant.helpers.entity_registry",
+            async_get=lambda hass: hass.entity_registry,
         ),
         "homeassistant.helpers.entity": module(
-            "homeassistant.helpers.entity", EntityCategory=SimpleNamespace(CONFIG="config")
+            "homeassistant.helpers.entity",
+            EntityCategory=SimpleNamespace(CONFIG="config", DIAGNOSTIC="diagnostic"),
         ),
         "homeassistant.helpers.entity_platform": module(
             "homeassistant.helpers.entity_platform", AddEntitiesCallback=object
+        ),
+        "homeassistant.helpers.translation": module(
+            "homeassistant.helpers.translation",
+            async_get_cached_translations=cached_translations,
         ),
         "homeassistant.helpers.update_coordinator": module(
             "homeassistant.helpers.update_coordinator", CoordinatorEntity=CoordinatorEntity,
@@ -206,19 +302,18 @@ def load_entity_platforms():
         ),
     }
     with patch.dict(sys.modules, replacements):
-        loaded = {}
+        spec = importlib.util.spec_from_file_location(
+            name, INTEGRATION / "__init__.py", submodule_search_locations=[str(INTEGRATION)]
+        )
+        package = sys.modules[name] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(package)
+        ENTITY_MODULES["setup"] = package
         for part in (
-            "sensor_metadata", "entity", "outages", "outage_coordinator",
-            "outage_entities", "sensor", "number", "select", "binary_sensor", "calendar",
+            "api", "availability", "coordinator", "entity", "outages", "outage_entities",
+            "sensor", "number", "select", "switch", "binary_sensor", "calendar",
         ):
-            spec = importlib.util.spec_from_file_location(
-                f"{name}.{part}", root / f"{part}.py"
-            )
-            loaded[part] = importlib.util.module_from_spec(spec)
-            sys.modules[spec.name] = loaded[part]
-            spec.loader.exec_module(loaded[part])
-        ENTITY_MODULES.update(loaded)
-        return loaded["sensor"], loaded["number"]
+            ENTITY_MODULES[part] = importlib.import_module(f"{name}.{part}")
+        return ENTITY_MODULES["sensor"], ENTITY_MODULES["number"]
 
 
 class FakeHass:

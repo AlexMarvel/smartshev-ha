@@ -1,4 +1,4 @@
-"""Small availability state machine independent from Home Assistant internals."""
+"""How long the last readings stay valid, independent from Home Assistant internals."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ class AvailabilityTracker:
     grace_seconds: float
     last_logger_success: float | None = None
     last_inverter_success: float | None = None
-    state: str = "offline"
 
     def record_snapshot(self, data: dict[str, Any], now: float | None = None) -> None:
         """Record one valid HTTP snapshot and its inverter freshness."""
@@ -30,16 +29,6 @@ class AvailabilityTracker:
             self.last_inverter_success = current - (float(age_ms) / 1000.0)
         elif data.get("available") is True:
             self.last_inverter_success = current
-
-        if data.get("available") is True and self.inverter_fresh(current):
-            self.state = "online"
-        else:
-            self.state = "degraded" if self.inverter_fresh(current) else "offline"
-
-    def record_http_failure(self, now: float | None = None) -> None:
-        """Keep a recent snapshot through a short HTTP interruption."""
-        current = monotonic() if now is None else now
-        self.state = "degraded" if self.data_fresh(current) else "offline"
 
     def logger_fresh(self, now: float | None = None) -> bool:
         current = monotonic() if now is None else now

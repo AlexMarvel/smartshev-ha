@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 import voluptuous as vol
-from support import API, FLOW, FakeHass, FlowAbort
+from support import API, FLOW, FakeHass, FlowAbort, translation
 
 
 class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
@@ -93,12 +93,125 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                             {"id": "SL-OTHER", "name": "Workshop", "cloud": True}],
             })
             client.async_connect_account = AsyncMock(return_value="new-grant")
-            self.assertEqual((await self.flow.async_step_reauth(self.entry.data))["step_id"], "account")
+            # The prompt may wait for hours and Home Assistant repeats the step
+            # when it is opened, while a login link lives only five minutes.
+            self.assertEqual((await self.flow.async_step_reauth(self.entry.data))["step_id"], "reauth_cloud")
+            self.assertEqual((await self.flow.async_step_reauth_cloud())["step_id"], "reauth_cloud")
+            client.async_begin_account_link.assert_not_called()
+            self.assertEqual((await self.flow.async_step_reauth_cloud({}))["step_id"], "account")
+            client.async_begin_account_link.assert_awaited_once_with()
             result = await self.flow.async_step_account({})
             client.async_connect_account.assert_awaited_once_with("SL-TEST", "cloud")
             self.assertEqual(result["reason"], "reauth_successful")
             self.assertEqual(self.entry.data, {"cloud_token": "new-grant"})
             self.assertEqual(self.hass.reloads, ["original-entry"])
+
+    async def test_cloud_reauth_stays_open_while_the_server_is_unreachable(self):
+        self.entry.data = {"cloud_token": "old-grant"}
+        offline = API.ShevLoggerConnectionError("offline")
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
+            client = cloud.return_value
+            client.async_begin_account_link = AsyncMock(side_effect=[
+                offline, {"code": "c" * 32, "approval": "a" * 32}, offline,
+            ])
+            client.async_poll_account_link = AsyncMock(
+                side_effect=API.ShevLoggerAuthError(401, "invalid_pairing")
+            )
+            await self.flow.async_step_reauth(self.entry.data)
+            refused = await self.flow.async_step_reauth_cloud({})
+            self.assertEqual(refused.get("step_id"), "reauth_cloud")
+            self.assertEqual(refused["errors"], {"base": "cloud_unreachable"})
+            self.assertEqual((await self.flow.async_step_reauth_cloud({}))["step_id"], "account")
+            # The link has expired and a new one cannot be created right now.
+            refused = await self.flow.async_step_account({})
+            self.assertEqual(refused.get("step_id"), "reauth_cloud")
+            self.assertEqual(refused["errors"], {"base": "cloud_unreachable"})
+        self.assertEqual(self.hass.updates, [])
+
+    async def test_a_failed_cloud_login_keeps_the_prompt_and_names_the_reason(self):
+        self.entry.data = {"cloud_token": "old-grant"}
+        own = {"id": "SL-TEST", "name": "Home", "lan": True, "cloud": True}
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
+            client = cloud.return_value
+            client.async_begin_account_link = AsyncMock(return_value={
+                "code": "c" * 32, "approval": "a" * 32,
+            })
+            client.async_connect_account = AsyncMock(side_effect=[
+                API.ShevLoggerConnectionError("HTTP 502"), "new-grant",
+            ])
+            await self.flow.async_step_reauth(self.entry.data)
+            for reply, error in (
+                ({"ticket": "ticket", "devices": [{**own, "id": "SL-OTHER"}]}, "account_without_gateway"),
+                ({"ticket": "ticket", "devices": []}, "account_without_gateway"),
+                ({"ticket": "ticket", "devices": [{**own, "cloud": False}]}, "account_without_gateway"),
+                ({"devices": [own]}, "cloud_unreachable"),
+                ({"ticket": "ticket", "devices": [own]}, "cloud_unreachable"),
+            ):
+                with self.subTest(reply=reply):
+                    client.async_poll_account_link = AsyncMock(return_value=reply)
+                    await self.flow.async_step_reauth_cloud({})
+                    result = await self.flow.async_step_account({})
+                    self.assertEqual(result.get("step_id"), "reauth_cloud", result.get("reason"))
+                    self.assertEqual(result["errors"], {"base": error})
+                    self.assertIn(error, translation("uk")["config"]["error"])
+            self.assertEqual(self.hass.updates, [])
+            # The same prompt takes the next sign-in, each time with its own link.
+            await self.flow.async_step_reauth_cloud({})
+            result = await self.flow.async_step_account({})
+        self.assertEqual(result["reason"], "reauth_successful")
+        self.assertEqual(self.entry.data, {"cloud_token": "new-grant"})
+        self.assertEqual(client.async_begin_account_link.await_count, 6)
+
+    async def test_a_failed_login_ends_a_window_the_owner_opened(self):
+        self.entry.data = {"cloud_token": "old-grant"}
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
+            client = cloud.return_value
+            client.async_begin_account_link = AsyncMock(return_value={
+                "code": "c" * 32, "approval": "a" * 32,
+            })
+            for open_window, devices, reason in (
+                (self.flow.async_step_account, [], "no_account_gateways"),
+                (self.flow.async_step_reconfigure, [
+                    {"id": "SL-OTHER", "name": "Workshop", "cloud": True},
+                ], "cloud_link_failed"),
+            ):
+                with self.subTest(reason=reason):
+                    client.async_poll_account_link = AsyncMock(
+                        return_value={"ticket": "ticket", "devices": devices}
+                    )
+                    await open_window()
+                    self.assertEqual(
+                        await self.flow.async_step_account({}), {"type": "abort", "reason": reason}
+                    )
+
+    async def test_changing_a_cloud_connection_opens_the_login_at_once(self):
+        # Here the owner is already in front of the form.
+        self.entry.data = {"cloud_token": "old-grant"}
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
+            client = cloud.return_value
+            client.async_begin_account_link = AsyncMock(return_value={
+                "code": "c" * 32, "approval": "a" * 32,
+            })
+            client.async_poll_account_link = AsyncMock(return_value={
+                "ticket": "ticket", "devices": [{"id": "SL-TEST", "name": "Home", "cloud": True}],
+            })
+            client.async_connect_account = AsyncMock(return_value="new-grant")
+            self.assertEqual((await self.flow.async_step_reconfigure())["step_id"], "account")
+            result = await self.flow.async_step_account({})
+        self.assertEqual(result["reason"], "reconfigure_successful")
+        self.assertEqual(self.entry.data, {"cloud_token": "new-grant"})
+
+    async def test_a_refused_login_check_keeps_the_link(self):
+        with patch.object(FLOW, "ShevLoggerAccountLink") as cloud:
+            client = cloud.return_value
+            client.async_begin_account_link = AsyncMock(return_value={
+                "code": "c" * 32, "approval": "a" * 32,
+            })
+            client.async_poll_account_link = AsyncMock(side_effect=API.ShevLoggerError("HTTP 403"))
+            await self.flow.async_step_account()
+            result = await self.flow.async_step_account({})
+            self.assertEqual(result["errors"], {"base": "cloud_unreachable"})
+            client.async_begin_account_link.assert_awaited_once_with()
 
     def token_field(self, result):
         schema = result["data_schema"].schema

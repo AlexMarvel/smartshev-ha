@@ -14,7 +14,9 @@ CLOUD_SCAN_INTERVAL_SECONDS = 15
 # like the web cabinet does.
 CLOUD_WRITE_POLL_SECONDS = 1
 CLOUD_WRITE_CONFIRM_SECONDS = 35
-DEFAULT_SCAN_INTERVAL_SECONDS = 3
+# A gateway takes reads up to 4 s apart for a person watching and prepares data
+# without a pause; a slower reader lets it rest and still gets fresh values.
+DEFAULT_SCAN_INTERVAL_SECONDS = 5
 AVAILABILITY_GRACE_SECONDS = 30
 HTTP_REQUEST_ATTEMPTS = 2
 HTTP_REQUEST_TIMEOUT_SECONDS = 3

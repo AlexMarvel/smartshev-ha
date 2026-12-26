@@ -79,32 +79,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         coordinator.reload_on_firmware_change = True
 
-    # Version 0.1 exposed writable parameters as read-only sensors. Remove
-    # those obsolete registry entries before the native control entities are
-    # created, otherwise Home Assistant keeps unavailable duplicates forever.
+    # Home Assistant would keep an entity that no longer exists as unavailable
+    # forever. A reading that became a setting leaves its sensor behind; an
+    # optional battery that is not connected leaves all of its entities, and the
+    # coordinator reloads this entry when the battery appears.
     registry = er.async_get(hass)
     device_id = str(info["device"]["id"])
     for description in all_entities:
-        if (
-            description.get("writable") is True
-            and description.get("platform") in {"number", "select", "switch"}
-            and description.get("key")
-        ):
-            unique_id = f"{device_id}_{description['key']}"
-            if old_entity_id := registry.async_get_entity_id(
-                "sensor", DOMAIN, unique_id
+        platform = entity_platform(description)
+        gone = set() if platform == "sensor" else {"sensor"}
+        if not entity_is_active(description, info):
+            gone.add(platform)
+        for domain in gone:
+            if entity_id := registry.async_get_entity_id(
+                domain, DOMAIN, f"{device_id}_{description.get('key')}"
             ):
-                registry.async_remove(old_entity_id)
-
-        # Optional BMS/PACK telemetry must not leave a page of unavailable
-        # entities when the inverter has no compatible BMS connection. The
-        # coordinator reloads this same entry when its anchor appears later.
-        if not entity_is_active(description, info) and description.get("key"):
-            unique_id = f"{device_id}_{description['key']}"
-            if old_entity_id := registry.async_get_entity_id(
-                entity_platform(description), DOMAIN, unique_id
-            ):
-                registry.async_remove(old_entity_id)
+                registry.async_remove(entity_id)
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = ShevLoggerRuntimeData(
         info=info,

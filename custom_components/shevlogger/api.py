@@ -8,7 +8,10 @@ import logging
 from typing import Any
 from urllib.parse import quote, urlsplit
 
-from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from aiohttp import (
+    ClientConnectorError, ClientError, ClientResponse, ClientSession, ClientTimeout,
+    ConnectionTimeoutError,
+)
 
 from .const import (
     CLOUD_URL,
@@ -30,15 +33,13 @@ class ShevLoggerError(Exception):
 class ShevLoggerAuthError(ShevLoggerError):
     """An authorization failure with a safe, translatable reason."""
 
-    def __init__(self, status: int, reason: str = "auth_rejected") -> None:
+    def __init__(self, status: int, reason: str | None = None) -> None:
         messages = {
             "invalid_auth": "LAN access token does not match the gateway",
             "missing_bearer": "Gateway did not receive a Bearer authorization header",
             "auth_rejected": "LAN authorization rejected; check the gateway address and token",
             "invalid_pairing": "The Home Assistant pairing code has expired or was already used",
             "invalid_cloud_grant": "The SmartShev cloud connection needs to be linked again",
-            "device_access_denied": "This gateway no longer has SmartShev cloud access",
-            "control_required": "This SmartShev account can only view this gateway",
         }
         self.reason = reason if reason in messages else "auth_rejected"
         super().__init__(f"{messages[self.reason]} (HTTP {status})")
@@ -50,6 +51,10 @@ class ShevLoggerConnectionError(ShevLoggerError):
 
 class ShevLoggerUnsupportedError(ShevLoggerConnectionError):
     """The gateway firmware or server does not offer this endpoint yet."""
+
+
+class ShevLoggerNoAnswerError(ShevLoggerConnectionError):
+    """The request was sent, but no readable answer came: a setting may be applied."""
 
 
 def normalize_host(value: str) -> str:
@@ -71,6 +76,17 @@ def normalize_host(value: str) -> str:
     ):
         raise ValueError("invalid host")
     return parsed.hostname
+
+
+async def _refusal(response: ClientResponse) -> str | None:
+    """The short reason in an error reply; no other text of a reply is ever shown."""
+    raw = await response.read()
+    try:
+        payload = json_module.loads(raw) if len(raw) <= 4096 else None
+    except ValueError:
+        return None
+    reason = payload.get("error") if isinstance(payload, dict) else None
+    return reason[:200] if isinstance(reason, str) and reason else None
 
 
 class ShevLoggerApi:
@@ -147,8 +163,11 @@ class ShevLoggerApi:
                 payload = json_module.loads(text_payload)
         except ShevLoggerError:
             raise
-        except (ClientError, TimeoutError, ValueError, TypeError) as error:
+        except (ClientConnectorError, ConnectionTimeoutError) as error:
             raise ShevLoggerConnectionError(str(error)) from error
+        except (ClientError, TimeoutError, ValueError, TypeError) as error:
+            # The time limit of a whole request has no text of its own.
+            raise ShevLoggerNoAnswerError(str(error) or "No answer in time") from error
 
         if not isinstance(payload, dict) or (
             require_api_version and payload.get("apiVersion") != 1
@@ -158,44 +177,30 @@ class ShevLoggerApi:
 
     @staticmethod
     async def _raise_for_status(response: ClientResponse) -> None:
+        if response.status < 300:
+            return
+        reason = await _refusal(response)
         if response.status in (401, 403):
-            raw = await response.read()
-            reason = "auth_rejected"
-            try:
-                payload = json_module.loads(raw) if len(raw) <= 4096 else None
-            except (ValueError, UnicodeDecodeError):
-                payload = None
-            # Never include arbitrary response text (or credentials) in errors.
-            if isinstance(payload, dict):
-                if payload.get("error") == "credential_mismatch":
-                    reason = "invalid_auth"
-                elif payload.get("error") == "missing_bearer":
-                    reason = "missing_bearer"
-                elif payload.get("error") in (
-                    "invalid_pairing", "invalid_cloud_grant", "device_access_denied",
-                    "control_required",
-                ):
-                    reason = payload["error"]
-            raise ShevLoggerAuthError(response.status, reason)
-        if 300 <= response.status < 400:
-            await response.read()
+            # A gateway calls a wrong key access_denied, before October 2026
+            # credential_mismatch. The error replaces a reason it does not know.
+            raise ShevLoggerAuthError(
+                response.status,
+                "invalid_auth" if reason in ("access_denied", "credential_mismatch")
+                else reason,
+            )
+        if response.status < 400:
             raise ShevLoggerConnectionError(
                 "HTTP redirect refused; check the gateway address"
             )
         if response.status == 404:
-            await response.read()
             raise ShevLoggerUnsupportedError("HTTP 404")
-        if response.status >= 400:
-            await response.read()
-            raise ShevLoggerConnectionError(f"HTTP {response.status}")
+        raise ShevLoggerConnectionError(reason or f"HTTP {response.status}")
 
     async def async_get_schema(self) -> dict[str, Any]:
         entities: list[dict[str, Any]] = []
         cursor = 0
         first_page: dict[str, Any] | None = None
-        # Firmware pages keep the ESP32 JSON document bounded. The hard limit
-        # also prevents a broken device from creating an infinite setup loop.
-        for _ in range(16):
+        while True:
             page = await self._json(f"schema?cursor={cursor}")
             if first_page is None:
                 first_page = page
@@ -211,12 +216,16 @@ class ShevLoggerApi:
                 result["entities"] = entities
                 return result
 
-            next_cursor = page.get("nextCursor")
-            if not isinstance(next_cursor, int) or next_cursor <= cursor:
+            # The gateway shortens its pages when memory is low, so their number
+            # says nothing. The declared total ends a broken catalogue instead.
+            next_cursor, total = page.get("nextCursor"), first_page.get("total")
+            if (
+                not isinstance(next_cursor, int)
+                or not isinstance(total, int)
+                or not cursor < next_cursor < total
+            ):
                 raise ShevLoggerConnectionError("Invalid entity cursor")
             cursor = next_cursor
-
-        raise ShevLoggerConnectionError("Entity catalogue is too large")
 
     async def async_get_state(self) -> dict[str, Any]:
         """Return the same canonical state document used by the mobile app."""
@@ -254,20 +263,15 @@ class _SmartShevCloud(ShevLoggerApi):
 
     @staticmethod
     async def _raise_for_status(response: ClientResponse) -> None:
-        # The server explains a rejected setting (bounds, active scenario,
-        # pending write); keep that safe, short reason for the user.
-        if response.status in (400, 409):
-            raw = await response.read()
-            try:
-                payload = json_module.loads(raw) if len(raw) <= 4096 else None
-            except (ValueError, UnicodeDecodeError):
-                payload = None
-            reason = payload.get("error") if isinstance(payload, dict) else None
-            raise ShevLoggerConnectionError(
-                reason[:200] if isinstance(reason, str) and reason
-                else f"HTTP {response.status}"
-            )
-        await ShevLoggerApi._raise_for_status(response)
+        if response.status != 403:
+            return await ShevLoggerApi._raise_for_status(response)
+        # The key is valid and works again once the access returns, so Home
+        # Assistant must keep asking instead of requesting a new login.
+        reason = await _refusal(response)
+        raise ShevLoggerError(
+            "This gateway no longer has SmartShev cloud access"
+            if reason == "device_access_denied" else reason or "HTTP 403"
+        )
 
 
 class ShevLoggerAccountLink(_SmartShevCloud):
@@ -316,7 +320,11 @@ class ShevLoggerCloudApi(_SmartShevCloud):
         deadline = loop.time() + CLOUD_WRITE_CONFIRM_SECONDS
         while loop.time() < deadline:
             await asyncio.sleep(CLOUD_WRITE_POLL_SECONDS)
-            command = await self._json(f"commands/{command_id}")
+            try:
+                command = await self._json_once(f"commands/{command_id}")
+            except ShevLoggerConnectionError:
+                # The setting is queued; a broken link says nothing about it.
+                continue
             status = command.get("status")
             if status == "completed":
                 return {"ok": True, "commandId": command_id}
@@ -324,6 +332,4 @@ class ShevLoggerCloudApi(_SmartShevCloud):
                 raise ShevLoggerConnectionError(
                     str(command.get("error") or "The gateway rejected the value")
                 )
-        raise ShevLoggerConnectionError(
-            "The gateway has not confirmed the change yet; check the value later"
-        )
+        raise ShevLoggerNoAnswerError("No confirmation from the gateway in time")
