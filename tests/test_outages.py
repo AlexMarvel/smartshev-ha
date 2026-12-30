@@ -33,6 +33,12 @@ def document(today, tomorrow=None, **extra):
             "days": days, **extra}
 
 
+def refusal(reason):
+    """The gateway and the server give a reason without any hours."""
+    return {"apiVersion": 1, "reason": reason, "now": ts(0, 7), "queueId": "3.1", "sourceId": "volyn",
+            "fetchedAt": 0, "validUntil": 0, "alertsOnly": False, "days": []}
+
+
 class OutageScheduleTests(unittest.TestCase):
     def test_the_day_total_counts_every_window_not_only_the_first(self):
         # The user's case: 08:30-12:00 and 15:30-19:00 is 7 h without power.
@@ -81,10 +87,31 @@ class OutageScheduleTests(unittest.TestCase):
         self.assertFalse(schedule.usable(at(0, 7, 30)))
         self.assertIsNone(schedule.upcoming(at(0, 7, 30)))
         self.assertIsNone(schedule.day(at(0, 7, 30)))
-        failed = OUTAGES.parse_outages({"apiVersion": 1, "reason": "stale_schedule", "days": []})
+        failed = OUTAGES.parse_outages(refusal("stale_schedule"))
         self.assertFalse(failed.usable(at(0, 7)))
         self.assertEqual(failed.events(at(0, 0), at(2, 0)), [])
-        self.assertEqual(failed.attributes(at(0, 7))["reason"], "stale_schedule")
+
+    def test_the_status_says_whether_there_are_hours_and_why_not(self):
+        hours = document([[ts(0, 8), ts(0, 9)]])
+        for answer, status in (
+            (hours, "active"),
+            ({**hours, "alertsOnly": True}, "preliminary"),
+            ({**hours, "validUntil": ts(0, 7)}, "no_data"),
+            (refusal("emergency"), "emergency"),
+            (refusal("schedule_missing"), "not_published"),
+            # The owner chooses the queue, for the first time or again.
+            (refusal("location_missing"), "queue_needed"),
+            (refusal("location_changed"), "queue_needed"),
+            (refusal("binding_missing"), "queue_needed"),
+            (refusal("binding_changed"), "queue_needed"),
+            (refusal("queue_missing"), "queue_needed"),
+            (refusal("source_unavailable"), "no_data"),
+            (refusal("clock_invalid"), "no_data"),
+            (refusal("a_reason_of_newer_firmware"), "no_data"),
+        ):
+            with self.subTest(reason=answer["reason"], status=status):
+                self.assertEqual(OUTAGES.parse_outages(answer).status(at(0, 7)), status)
+                self.assertIn(status, OUTAGES.STATUSES)
 
     def test_a_day_without_outages_is_zero_hours(self):
         schedule = OUTAGES.parse_outages(document([]))

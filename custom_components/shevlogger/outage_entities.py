@@ -10,7 +10,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .entity import gateway_device_info
 from .outage_coordinator import ShevLoggerOutageCoordinator, utcnow
-from .outages import OutageSchedule
+from .outages import STATUSES, OutageSchedule
 
 
 class ShevLoggerOutageEntity(CoordinatorEntity[ShevLoggerOutageCoordinator]):
@@ -46,6 +46,29 @@ class ShevLoggerOutageEntity(CoordinatorEntity[ShevLoggerOutageCoordinator]):
     def extra_state_attributes(self) -> dict[str, Any]:
         schedule = self.schedule
         return schedule.attributes(utcnow()) if schedule else {}
+
+
+class OutageStatusSensor(ShevLoggerOutageEntity, SensorEntity):
+    """Says why there is no schedule while the other outage entities are gone."""
+
+    _attr_device_class = "enum"
+    _attr_options = STATUSES
+    _attr_icon = "mdi:calendar-text"
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success and self.schedule is not None
+
+    @property
+    def native_value(self) -> str | None:
+        return self.schedule.status(utcnow()) if self.schedule else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        schedule = self.schedule
+        if schedule is None:
+            return {}
+        return {"queue": schedule.queue or None, "reason": schedule.reason or None}
 
 
 class OutageTimestampSensor(ShevLoggerOutageEntity, SensorEntity):
@@ -124,7 +147,11 @@ class OutageHoursSensor(ShevLoggerOutageEntity, SensorEntity):
         }
 
 
-OUTAGE_SENSOR_KEYS = (
-    "next_outage", "power_return", "outage_hours_today", "outage_hours_tomorrow",
-)
+OUTAGE_SENSORS = {
+    "outage_schedule_status": OutageStatusSensor,
+    "next_outage": OutageTimestampSensor,
+    "power_return": OutageTimestampSensor,
+    "outage_hours_today": OutageHoursSensor,
+    "outage_hours_tomorrow": OutageHoursSensor,
+}
 

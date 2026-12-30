@@ -15,6 +15,19 @@ from typing import Any
 MAX_DAYS = 2
 MAX_WINDOWS_PER_DAY = 48
 
+# What a reason means for the owner. Any other one, also of newer firmware,
+# leaves them without current hours.
+STATUS_OF_REASON = {
+    "emergency": "emergency",
+    "schedule_missing": "not_published",
+    "location_missing": "queue_needed",
+    "location_changed": "queue_needed",
+    "binding_missing": "queue_needed",
+    "binding_changed": "queue_needed",
+    "queue_missing": "queue_needed",
+}
+STATUSES = ["active", "preliminary", "emergency", "not_published", "queue_needed", "no_data"]
+
 
 def _utc(value: Any) -> datetime:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -76,6 +89,12 @@ class OutageSchedule:
             and now < self.valid_until
         )
 
+    def status(self, now: datetime) -> str:
+        """Whether there are hours to go by and, if not, why."""
+        if self.usable(now):
+            return "preliminary" if self.alerts_only else "active"
+        return STATUS_OF_REASON.get(self.reason, "no_data")
+
     @property
     def windows(self) -> tuple[OutageWindow, ...]:
         """All windows in order; one outage across midnight stays one window."""
@@ -129,7 +148,6 @@ class OutageSchedule:
             "fetched_at": self.fetched_at.isoformat() if self.fetched_at else None,
             "valid_until": self.valid_until.isoformat() if self.valid_until else None,
             "preliminary": self.alerts_only,
-            "reason": self.reason or None,
         }
         for name, offset in (("today", 0), ("tomorrow", 1)):
             day = self.day(now, offset)

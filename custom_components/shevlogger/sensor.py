@@ -15,9 +15,7 @@ from . import ShevLoggerRuntimeData
 from .const import DOMAIN
 from .coordinator import ShevLoggerCoordinator
 from .entity import ShevLoggerEntity, gateway_device_info
-from .outage_entities import (
-    OUTAGE_SENSOR_KEYS, OutageHoursSensor, OutageTimestampSensor,
-)
+from .outage_entities import OUTAGE_SENSORS
 from .sensor_metadata import resolve_sensor_metadata
 
 
@@ -30,11 +28,8 @@ async def async_setup_entry(
     async_add_entities([GatewayFirmwareSensor(runtime.coordinator, runtime.info)])
     if runtime.outage_coordinator is not None:
         async_add_entities(
-            (
-                OutageTimestampSensor if key in ("next_outage", "power_return")
-                else OutageHoursSensor
-            )(runtime.outage_coordinator, runtime.info, key)
-            for key in OUTAGE_SENSOR_KEYS
+            sensor(runtime.outage_coordinator, runtime.info, key)
+            for key, sensor in OUTAGE_SENSORS.items()
         )
     async_add_entities(
         ShevLoggerSensor(runtime.coordinator, runtime.info, description)

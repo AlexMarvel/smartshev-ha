@@ -309,7 +309,8 @@ def load_entity_platforms():
         spec.loader.exec_module(package)
         ENTITY_MODULES["setup"] = package
         for part in (
-            "api", "availability", "coordinator", "entity", "outages", "outage_entities",
+            "api", "availability", "coordinator", "entity", "outages", "outage_coordinator",
+            "outage_entities",
             "sensor", "number", "select", "switch", "binary_sensor", "calendar",
         ):
             ENTITY_MODULES[part] = importlib.import_module(f"{name}.{part}")

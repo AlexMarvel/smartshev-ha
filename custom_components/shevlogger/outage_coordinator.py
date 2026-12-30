@@ -22,7 +22,7 @@ def utcnow() -> datetime:
 
 
 class ShevLoggerOutageCoordinator(DataUpdateCoordinator[OutageSchedule]):
-    """One read a minute; a failed read keeps the schedule while it is valid."""
+    """One read a minute; without an answer the schedule stays while it is valid."""
 
     def __init__(
         self, hass: HomeAssistant, entry: ConfigEntry, api: ShevLoggerApi
@@ -37,14 +37,20 @@ class ShevLoggerOutageCoordinator(DataUpdateCoordinator[OutageSchedule]):
         self.api = api
 
     async def _async_update_data(self) -> OutageSchedule:
+        # The gateway already vouched for these windows until validUntil; a
+        # short interruption must not blank them.
+        valid = self.data if self.data and self.data.usable(utcnow()) else None
         try:
-            return parse_outages(await self.api.async_get_outages())
+            schedule = parse_outages(await self.api.async_get_outages())
         except ShevLoggerAuthError as error:
             raise ConfigEntryAuthFailed(str(error)) from error
         except (ShevLoggerError, ValueError) as error:
-            # The gateway already vouched for these windows until validUntil;
-            # a short LAN or cloud interruption must not blank them.
-            if self.data is not None and self.data.usable(utcnow()):
-                _LOGGER.debug("Outage schedule read failed; keeping it: %s", error)
-                return self.data
-            raise UpdateFailed(str(error)) from error
+            if valid is None:
+                raise UpdateFailed(str(error)) from error
+            _LOGGER.debug("Outage schedule read failed; keeping it: %s", error)
+            return valid
+        # This reason does not withdraw the schedule: the gateway is saving a new
+        # one at this moment, or the server waits for the source after midnight.
+        if schedule.reason == "source_unavailable" and valid is not None:
+            return valid
+        return schedule

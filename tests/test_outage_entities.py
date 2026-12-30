@@ -5,12 +5,15 @@ import unittest
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
-from support import ENTITY_MODULES, cached_translations, load_entity_platforms
+from support import ENTITY_MODULES, cached_translations, load_entity_platforms, translation
 
 load_entity_platforms()
+API = ENTITY_MODULES["api"]
 OUTAGES = ENTITY_MODULES["outages"]
+READING = ENTITY_MODULES["outage_coordinator"]
+SENSOR = ENTITY_MODULES["sensor"]
 BINARY = ENTITY_MODULES["binary_sensor"]
 CALENDAR = ENTITY_MODULES["calendar"]
 ENTITIES = ENTITY_MODULES["outage_entities"]
@@ -27,15 +30,67 @@ def at(day, hour, minute=0):
     return datetime.fromtimestamp(ts(day, hour, minute), tz=timezone.utc)
 
 
-SCHEDULE = OUTAGES.parse_outages({
-    "apiVersion": 1, "reason": "", "queueId": "3.1", "sourceId": "volyn",
+DOCUMENT = {
+    "apiVersion": 1, "reason": "", "now": ts(0, 7), "queueId": "3.1", "sourceId": "volyn",
     "fetchedAt": ts(0, 7), "validUntil": ts(2, 0), "alertsOnly": False,
     "days": [
         {"date": "2026-12-08", "start": ts(0, 0), "end": ts(1, 0),
          "intervals": [[ts(0, 8, 30), ts(0, 12)], [ts(0, 15, 30), ts(0, 19)]]},
         {"date": "2026-12-09", "start": ts(1, 0), "end": ts(2, 0), "intervals": []},
     ],
-})
+}
+SCHEDULE = OUTAGES.parse_outages(DOCUMENT)
+
+
+def refusal(reason):
+    """The gateway and the server give a reason without any hours."""
+    return {**DOCUMENT, "reason": reason, "fetchedAt": 0, "validUntil": 0, "days": []}
+
+
+class OutageReadingTests(unittest.IsolatedAsyncioTestCase):
+    """What the entities have after each answer about the schedule."""
+
+    def setUp(self):
+        self.api = SimpleNamespace()
+        self.coordinator = READING.ShevLoggerOutageCoordinator(None, None, self.api)
+
+    async def read(self, moment, answer):
+        self.api.async_get_outages = AsyncMock(side_effect=[answer])
+        with patch.multiple(READING, utcnow=lambda: moment):
+            self.coordinator.data = await self.coordinator._async_update_data()
+        return self.coordinator.data
+
+    async def test_an_answer_that_says_nothing_about_the_schedule_does_not_hide_it(self):
+        schedule = await self.read(at(0, 7), {**DOCUMENT, "validUntil": ts(0, 7, 10)})
+        for name, answer in (
+            ("the gateway is saving a new schedule",
+             {"apiVersion": 1, "reason": "source_unavailable", "days": []}),
+            ("the server waits for the source to begin a new day", refusal("source_unavailable")),
+            ("a short interruption", API.ShevLoggerConnectionError("HTTP 503")),
+            ("a broken document", {"apiVersion": 1}),
+        ):
+            with self.subTest(name):
+                self.assertIs(await self.read(at(0, 7, 9), answer), schedule)
+        # Nobody vouches for the old hours any longer.
+        expired = await self.read(at(0, 7, 10), refusal("source_unavailable"))
+        self.assertEqual(expired.reason, "source_unavailable")
+
+    async def test_a_withdrawn_schedule_is_gone_at_once(self):
+        for reason in ("emergency", "schedule_missing", "location_changed", "queue_missing"):
+            with self.subTest(reason=reason):
+                await self.read(at(0, 7), DOCUMENT)
+                self.assertEqual((await self.read(at(0, 7, 1), refusal(reason))).reason, reason)
+
+    async def test_without_a_valid_schedule_a_failed_read_is_a_failure(self):
+        lost = API.ShevLoggerConnectionError("HTTP 503")
+        for known in (None, OUTAGES.parse_outages(refusal("emergency"))):
+            with self.subTest(known=known):
+                self.coordinator.data = known
+                with self.assertRaises(READING.UpdateFailed):
+                    await self.read(at(0, 7), lost)
+        self.coordinator.data = SCHEDULE
+        with self.assertRaises(READING.ConfigEntryAuthFailed):
+            await self.read(at(0, 7), API.ShevLoggerAuthError("HTTP 401"))
 
 
 class OutageEntityTests(unittest.TestCase):
@@ -49,11 +104,51 @@ class OutageEntityTests(unittest.TestCase):
         return patch.multiple(ENTITIES, utcnow=lambda: moment)
 
     def sensors(self):
-        return {
-            key: (ENTITIES.OutageTimestampSensor if key in ("next_outage", "power_return")
-                  else ENTITIES.OutageHoursSensor)(self.coordinator, self.info, key)
-            for key in ENTITIES.OUTAGE_SENSOR_KEYS
-        }
+        """The outage sensors as the platform adds them, the status apart."""
+        added = []
+        runtime = SimpleNamespace(
+            coordinator=self.coordinator, info=self.info, entities=[],
+            outage_coordinator=self.coordinator,
+        )
+        asyncio.run(SENSOR.async_setup_entry(
+            SimpleNamespace(data={"shevlogger": {"entry": runtime}}),
+            SimpleNamespace(entry_id="entry"), added.extend,
+        ))
+        sensors = {sensor._attr_translation_key: sensor for sensor in added}
+        del sensors["gateway_firmware"]
+        self.status = sensors.pop("outage_schedule_status")
+        return sensors
+
+    def test_the_status_stays_and_says_why_there_is_no_schedule(self):
+        hidden = [
+            *self.sensors().values(),
+            CALENDAR.OutageScheduleCalendar(self.coordinator, self.info, "outage_schedule"),
+            BINARY.ScheduledOutageBinarySensor(self.coordinator, self.info, "outage_now"),
+        ]
+        self.assertEqual(len(hidden), 6)
+        with self.now(at(0, 7)):
+            self.assertTrue(self.status.available)
+            self.assertEqual(self.status.native_value, "active")
+            self.coordinator.data = OUTAGES.parse_outages(refusal("emergency"))
+            self.assertFalse(any(entity.available for entity in hidden))
+            self.assertTrue(self.status.available)
+            self.assertEqual(self.status.native_value, "emergency")
+            self.assertEqual(
+                self.status.extra_state_attributes, {"queue": "3.1", "reason": "emergency"}
+            )
+            # Nothing is known while the gateway itself does not answer.
+            self.coordinator.last_update_success = False
+            self.assertFalse(self.status.available)
+            self.coordinator.last_update_success, self.coordinator.data = True, None
+            self.assertFalse(self.status.available)
+        self.assertEqual(self.status._attr_unique_id, "SL-TEST_outage_outage_schedule_status")
+
+    def test_every_status_has_its_words_in_both_languages(self):
+        self.sensors()
+        self.assertEqual(self.status.device_class, "enum")
+        for language in ("en", "uk"):
+            words = translation(language)["entity"]["sensor"]["outage_schedule_status"]
+            self.assertEqual(sorted(words["state"]), sorted(self.status._attr_options))
 
     def test_sensors_report_the_next_outage_return_and_daily_hours(self):
         sensors = self.sensors()
